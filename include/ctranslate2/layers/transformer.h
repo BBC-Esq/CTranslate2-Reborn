@@ -225,14 +225,6 @@ namespace ctranslate2 {
         return true;
       }
 
-    protected:
-      Dense& output_layer() override {
-        return _proj;
-      }
-
-      // First layer using regular attention (hybrid models may start with linear attention).
-      const AttentionLayer& first_self_attention() const;
-
       void decode(const StorageView& ids,
                   const StorageView* lengths,
                   dim_t step,
@@ -240,6 +232,14 @@ namespace ctranslate2 {
                   StorageView* outputs = nullptr,
                   StorageView* attention = nullptr,
                   bool return_logits = true);
+
+    protected:
+      Dense& output_layer() override {
+        return _proj;
+      }
+
+      // First layer using regular attention (hybrid models may start with linear attention).
+      const AttentionLayer& first_self_attention() const;
 
       const dim_t _num_heads;
       const ComputeType _compute_type;

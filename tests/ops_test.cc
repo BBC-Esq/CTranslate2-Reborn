@@ -1426,45 +1426,47 @@ TEST_P(OpDeviceFPTest, RMSNormRoundBeforeScale) {
 TEST_P(OpDeviceFPTest, RotaryRoundProducts) {
   const Device device = GetParam().device;
   const DataType dtype = GetParam().dtype;
-  const dim_t width = 10;
-  const dim_t rotated_width = 6;
-  std::vector<float> values(2 * 3 * width);
-  std::vector<float> sin_values(3 * rotated_width), cos_values(sin_values.size());
-  for (size_t i = 0; i < values.size(); ++i)
-    values[i] = std::sin(float(i + 1) * 1.37f) * 3.1f;
-  for (size_t i = 0; i < sin_values.size(); ++i) {
-    sin_values[i] = std::sin(float(i) * 0.71f);
-    cos_values[i] = std::cos(float(i) * 0.71f);
-  }
-  const auto input = StorageView({1, 2, 3, width}, values).to(dtype);
-  const auto sin = StorageView({3, rotated_width}, sin_values).to(dtype);
-  const auto cos = StorageView({3, rotated_width}, cos_values).to(dtype);
-  const auto x32 = input.to_float32(), s32 = sin.to_float32(), c32 = cos.to_float32();
-  for (const bool interleave : {false, true}) {
-    StorageView a(input.shape(), DataType::FLOAT32), b(input.shape(), DataType::FLOAT32);
-    for (dim_t i = 0; i < input.size(); ++i) {
-      const dim_t col = i % width;
-      const dim_t time = (i / width) % 3;
-      if (col >= rotated_width) {
-        a.at<float>(i) = x32.at<float>(i);
-        b.at<float>(i) = 0;
-        continue;
-      }
-      const bool negative = interleave ? col % 2 == 0 : col < rotated_width / 2;
-      const dim_t distance = interleave ? 1 : rotated_width / 2;
-      const dim_t partner = i + (negative ? distance : -distance);
-      a.at<float>(i) = x32.at<float>(i) * c32.at<float>(time * rotated_width + col);
-      b.at<float>(i) = (negative ? -x32.at<float>(partner) : x32.at<float>(partner))
-        * s32.at<float>(time * rotated_width + col);
+  // The second and third shapes qualify for CUDA's vector kernel, which does not round the products.
+  for (const auto& [width, rotated_width] : std::vector<std::pair<dim_t, dim_t>>{{10, 6}, {16, 8}, {16, 16}}) {
+    SCOPED_TRACE(::testing::Message() << "width=" << width << " rotated_width=" << rotated_width);
+    std::vector<float> values(2 * 3 * width);
+    std::vector<float> sin_values(3 * rotated_width), cos_values(sin_values.size());
+    for (size_t i = 0; i < values.size(); ++i)
+      values[i] = std::sin(float(i + 1) * 1.37f) * 3.1f;
+    for (size_t i = 0; i < sin_values.size(); ++i) {
+      sin_values[i] = std::sin(float(i) * 0.71f);
+      cos_values[i] = std::cos(float(i) * 0.71f);
     }
-    const auto ar = a.to(dtype).to_float32(), br = b.to(dtype).to_float32();
-    StorageView expected(input.shape(), DataType::FLOAT32);
-    for (dim_t i = 0; i < input.size(); ++i)
-      expected.at<float>(i) = ar.at<float>(i) + br.at<float>(i);
-    StorageView output(dtype, device);
-    ops::Rotary(rotated_width, interleave, /*round_products=*/true)(
-      input.to(device), sin.to(device), cos.to(device), output);
-    expect_storage_eq(output.to_float32(), expected.to(dtype).to_float32(), 1e-6);
+    const auto input = StorageView({1, 2, 3, width}, values).to(dtype);
+    const auto sin = StorageView({3, rotated_width}, sin_values).to(dtype);
+    const auto cos = StorageView({3, rotated_width}, cos_values).to(dtype);
+    const auto x32 = input.to_float32(), s32 = sin.to_float32(), c32 = cos.to_float32();
+    for (const bool interleave : {false, true}) {
+      StorageView a(input.shape(), DataType::FLOAT32), b(input.shape(), DataType::FLOAT32);
+      for (dim_t i = 0; i < input.size(); ++i) {
+        const dim_t col = i % width;
+        const dim_t time = (i / width) % 3;
+        if (col >= rotated_width) {
+          a.at<float>(i) = x32.at<float>(i);
+          b.at<float>(i) = 0;
+          continue;
+        }
+        const bool negative = interleave ? col % 2 == 0 : col < rotated_width / 2;
+        const dim_t distance = interleave ? 1 : rotated_width / 2;
+        const dim_t partner = i + (negative ? distance : -distance);
+        a.at<float>(i) = x32.at<float>(i) * c32.at<float>(time * rotated_width + col);
+        b.at<float>(i) = (negative ? -x32.at<float>(partner) : x32.at<float>(partner))
+          * s32.at<float>(time * rotated_width + col);
+      }
+      const auto ar = a.to(dtype).to_float32(), br = b.to(dtype).to_float32();
+      StorageView expected(input.shape(), DataType::FLOAT32);
+      for (dim_t i = 0; i < input.size(); ++i)
+        expected.at<float>(i) = ar.at<float>(i) + br.at<float>(i);
+      StorageView output(dtype, device);
+      ops::Rotary(rotated_width, interleave, /*round_products=*/true)(
+        input.to(device), sin.to(device), cos.to(device), output);
+      expect_storage_eq(output.to_float32(), expected.to(dtype).to_float32(), 1e-6);
+    }
   }
 }
 
@@ -1558,6 +1560,42 @@ TEST_P(OpDeviceFPTest, RMSNormShortRows) {
     StorageView y(dtype, device);
     ops::RMSNorm(1e-6, use_residual)(gamma.to(device).to(dtype), x.to(device).to(dtype), y);
     expect_storage_eq(y.to_float32(), expected.to(device), error);
+  }
+}
+
+TEST_P(OpDeviceFPTest, Rotary) {
+  // On CUDA, rotating 36 of the 128 values takes a different path than rotating all or 64 of them.
+  // The results are compared with the CPU implementation, with and without interleaving.
+  const Device device = GetParam().device;
+  const DataType dtype = GetParam().dtype;
+  const float error = GetParam().error;
+  const dim_t batch_size = 2;
+  const dim_t num_heads = 3;
+  const dim_t time = 5;
+  const dim_t depth = 128;
+  std::vector<float> x_values(batch_size * num_heads * time * depth);
+  for (size_t i = 0; i < x_values.size(); ++i)
+    x_values[i] = std::sin(0.11f * i);
+  const StorageView x({batch_size, num_heads, time, depth}, x_values);
+
+  for (const dim_t ndims : {depth, dim_t(64), dim_t(36)}) {
+    std::vector<float> sin_values(time * ndims);
+    std::vector<float> cos_values(time * ndims);
+    for (size_t i = 0; i < sin_values.size(); ++i) {
+      sin_values[i] = std::sin(0.07f * i);
+      cos_values[i] = std::cos(0.05f * i);
+    }
+    const StorageView sin({time, ndims}, sin_values);
+    const StorageView cos({time, ndims}, cos_values);
+
+    for (const bool interleave : {false, true}) {
+      const ops::Rotary rotary_op(ndims == depth ? 0 : ndims, interleave);
+      StorageView expected;
+      rotary_op(x, sin, cos, expected);
+      StorageView y(dtype, device);
+      rotary_op(x.to(device).to(dtype), sin.to(device).to(dtype), cos.to(device).to(dtype), y);
+      expect_storage_eq(y.to_float32(), expected.to(device), error);
+    }
   }
 }
 

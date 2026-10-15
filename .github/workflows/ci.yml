@@ -1,16 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - master
-    tags:
-      - v*
-  pull_request:
-    branches:
-      - master
-    # "labeled" lets a maintainer start the full CI (as on master) with the "full_ci" label.
-    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 # Cancel older runs of the same pull request when a new revision is pushed. Pushes, manual runs

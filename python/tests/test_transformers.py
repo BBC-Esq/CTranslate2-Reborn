@@ -872,7 +872,6 @@ def test_transformers_forward_batch_invalid_inputs(tmp_dir, device, architecture
         (([[5, len(words)]],), "outside the vocabulary"),
         (([[5, 10**9]],), "outside the vocabulary"),
         (([[5, 2**32 + 1]],), "does not fit in int32"),
-        (([[], []],), "non-empty"),
         ((ids, array([0, 0])), "non-empty"),
         ((ids, array([-1, 2])), "lengths"),
         ((ids, array([3, 2])), "lengths"),

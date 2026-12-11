@@ -127,3 +127,7 @@ Llama 3.1, 3.2 and 3.3 scale their rotary position frequencies. The converter sa
 
 - [Save Llama 3's RoPE scaling factor and original context length](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/1a1aacbc0a48e5b55918a8b4438363991c2dbfb1)
 - [Set the version to 4.9.2.post2](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/c1bf5ad8995faeec5441e5b463dfc1be9437ef88)
+
+## CI on the Windows runner image of 2026-12-07 (2026-12-11)
+
+- [Unpack the OPUS-MT test model with Python instead of unzip](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/16641a4211d239234adab60868cc29c6424e6cf4)

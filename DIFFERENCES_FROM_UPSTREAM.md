@@ -120,3 +120,10 @@ Packages such as faster-whisper depend on upstream's `ctranslate2` package, so p
 
 - [Warn at import when upstream's ctranslate2 is also installed](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/82b196a6d444e09a86ca4e63b942f8bba5049652)
 - [Explain in the README how to install with packages that depend on ctranslate2](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/5724f2ef89759fefaf36b5bd9119bbf4ab1d89cb)
+
+## Llama 3 RoPE scaling (2026-12-11)
+
+Llama 3.1, 3.2 and 3.3 scale their rotary position frequencies. The converter saved the scaling type without its factor or the original context length, so the runtime applied no scaling and the output drifted from Transformers as prompts grew. Convert these models again to get the fix. Released as 4.9.2.post2.
+
+- [Save Llama 3's RoPE scaling factor and original context length](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/1a1aacbc0a48e5b55918a8b4438363991c2dbfb1)
+- [Set the version to 4.9.2.post2](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/c1bf5ad8995faeec5441e5b463dfc1be9437ef88)

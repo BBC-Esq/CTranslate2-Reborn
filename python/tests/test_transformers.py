@@ -2083,7 +2083,7 @@ def test_transformers_llama3_rope_scaling(tmp_dir, device):
         "low_freq_factor": 1.0,
         "original_max_position_embeddings": 32,
     }
-    config = transformers.LlamaConfig(
+    config_args = dict(
         vocab_size=len(tokens),
         hidden_size=64,
         intermediate_size=128,
@@ -2092,13 +2092,13 @@ def test_transformers_llama3_rope_scaling(tmp_dir, device):
         num_key_value_heads=2,
         max_position_embeddings=256,
         rope_theta=10000.0,
-        rope_scaling=rope_scaling,
         # Larger random weights than the default, so that attention shapes the logits.
         initializer_range=0.1,
         bos_token_id=2,
         eos_token_id=1,
         pad_token_id=0,
     )
+    config = transformers.LlamaConfig(rope_scaling=rope_scaling, **config_args)
     torch.manual_seed(0)
     model = transformers.LlamaForCausalLM(config).eval()
     model_dir = str(tmp_dir.join("model"))
@@ -2114,8 +2114,8 @@ def test_transformers_llama3_rope_scaling(tmp_dir, device):
         expected = model(torch.tensor([ids])).logits[0].numpy()
         # The same weights without the scaling must give other logits, or this test
         # could not tell whether the scaling was applied.
-        config.rope_scaling = None
-        unscaled = transformers.LlamaForCausalLM(config).eval()
+        unscaled_config = transformers.LlamaConfig(**config_args)
+        unscaled = transformers.LlamaForCausalLM(unscaled_config).eval()
         unscaled.load_state_dict(model.state_dict())
         difference = unscaled(torch.tensor([ids])).logits[0].numpy() - expected
         assert np.abs(difference).max() > 0.1

@@ -113,3 +113,10 @@ Upstream's 4.9.0 adds an experimental backend for Apple GPUs (the `mps` device).
 Upstream's 4.9.0 adds a release gate: before a release is published, CI compares the new wheels with the latest release on PyPI, on the CPU, and fails on worse accuracy or a confirmed 10% drop in speed. Here the gate compares with the last release of `ctranslate2-reborn` instead of upstream's, and runs when a GitHub release is published or the workflow is started from the Actions tab.
 
 - [Compare the release gate with ctranslate2-reborn's last release](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/49e0cd3f1a504b62196e1a7f09709a219602fb44)
+
+## Installing with packages that depend on `ctranslate2` (2026-12-11)
+
+Packages such as faster-whisper depend on upstream's `ctranslate2` package, so pip installs it next to this fork and one overwrites the other's files. Importing the module now warns when both are installed, and the README says how to fix the install.
+
+- [Warn at import when upstream's ctranslate2 is also installed](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/82b196a6d444e09a86ca4e63b942f8bba5049652)
+- [Explain in the README how to install with packages that depend on ctranslate2](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/5724f2ef89759fefaf36b5bd9119bbf4ab1d89cb)

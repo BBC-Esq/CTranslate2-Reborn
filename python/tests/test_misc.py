@@ -58,3 +58,27 @@ def test_wildcard_import_still_exposes_lazy_submodules():
     )
 
     assert result.stdout.strip() == "['converters', 'specs']"
+
+
+@pytest.mark.parametrize(
+    "dist_infos,warns",
+    [
+        (["ctranslate2_reborn-4.9.2.post1.dist-info"], False),
+        (["ctranslate2-4.9.2.dist-info"], False),
+        (
+            ["ctranslate2_reborn-4.9.2.post1.dist-info", "ctranslate2-4.9.2.dist-info"],
+            True,
+        ),
+    ],
+)
+def test_warn_about_upstream_package(tmp_path, recwarn, dist_infos, warns):
+    import ctranslate2
+
+    for name in dist_infos:
+        (tmp_path / name).mkdir()
+    ctranslate2._warn_about_upstream_package(str(tmp_path))
+    messages = [str(w.message) for w in recwarn if w.category is RuntimeWarning]
+    messages = [message for message in messages if "pip uninstall" in message]
+    assert len(messages) == (1 if warns else 0)
+    if warns:
+        assert "(4.9.2)" in messages[0]

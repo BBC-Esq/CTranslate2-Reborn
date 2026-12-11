@@ -131,3 +131,4 @@ Llama 3.1, 3.2 and 3.3 scale their rotary position frequencies. The converter sa
 ## CI on the Windows runner image of 2026-12-07 (2026-12-11)
 
 - [Unpack the OPUS-MT test model with Python instead of unzip](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/16641a4211d239234adab60868cc29c6424e6cf4)
+- [Build the Llama 3 test's unscaled model from its own config](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/2841a0a3721f032b14c8eb81cb843b56f758bc6d)

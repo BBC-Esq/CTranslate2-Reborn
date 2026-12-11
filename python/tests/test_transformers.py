@@ -2056,6 +2056,74 @@ def test_get_rotary_params_keeps_rope_theta_when_scaling_is_set():
     assert rope_theta == 123456.0
 
 
+@test_utils.only_on_linux
+@test_utils.on_available_devices
+def test_transformers_llama3_rope_scaling(tmp_dir, device):
+    import tokenizers
+    import torch
+    import transformers
+
+    tokens = ["<pad>", "<eos>", "<bos>", "<unk>"] + ["tok%d" % i for i in range(60)]
+    vocabulary = {token: i for i, token in enumerate(tokens)}
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=tokenizers.Tokenizer(
+            tokenizers.models.WordLevel(vocabulary, unk_token="<unk>")
+        ),
+        bos_token="<bos>",
+        eos_token="<eos>",
+        unk_token="<unk>",
+        pad_token="<pad>",
+    )
+    # Like Llama 3.2 (an original context of 8192 and a factor of 32), with an original
+    # context of 32, so that a prompt of 48 tokens depends on the scaled frequencies.
+    rope_scaling = {
+        "rope_type": "llama3",
+        "factor": 8.0,
+        "high_freq_factor": 4.0,
+        "low_freq_factor": 1.0,
+        "original_max_position_embeddings": 32,
+    }
+    config = transformers.LlamaConfig(
+        vocab_size=len(tokens),
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        rope_theta=10000.0,
+        rope_scaling=rope_scaling,
+        # Larger random weights than the default, so that attention shapes the logits.
+        initializer_range=0.1,
+        bos_token_id=2,
+        eos_token_id=1,
+        pad_token_id=0,
+    )
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(config).eval()
+    model_dir = str(tmp_dir.join("model"))
+    model.save_pretrained(model_dir)
+    tokenizer.save_pretrained(model_dir)
+
+    converter = ctranslate2.converters.TransformersConverter(model_dir)
+    output_dir = converter.convert(str(tmp_dir.join("ctranslate2_model")))
+    generator = ctranslate2.Generator(output_dir, device=device, compute_type="float32")
+
+    ids = [2] + np.random.default_rng(0).integers(4, len(tokens), size=47).tolist()
+    with torch.no_grad():
+        expected = model(torch.tensor([ids])).logits[0].numpy()
+        # The same weights without the scaling must give other logits, or this test
+        # could not tell whether the scaling was applied.
+        config.rope_scaling = None
+        unscaled = transformers.LlamaForCausalLM(config).eval()
+        unscaled.load_state_dict(model.state_dict())
+        difference = unscaled(torch.tensor([ids])).logits[0].numpy() - expected
+        assert np.abs(difference).max() > 0.1
+
+    logits = _to_numpy(generator.forward_batch([[tokens[i] for i in ids]]), device)
+    np.testing.assert_allclose(logits[0], expected, atol=1e-4)
+
+
 def _save_tiny_gemma3(model_dir):
     import tokenizers
     import torch

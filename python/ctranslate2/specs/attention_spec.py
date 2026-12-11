@@ -92,6 +92,9 @@ class MultiHeadAttentionSpec(model_spec.LayerSpec):
                 self.rotary_scaling_long_factor = None
                 self.rotary_scaling_short_factor = None
             elif rotary_scaling_type is RotaryScalingType.Llama3:
+                self.rotary_scaling_factor = np.dtype("float32").type(
+                    rotary_scaling_factor
+                )
                 self.rotary_low_freq_factor = None
                 self.rotary_high_freq_factor = None
 

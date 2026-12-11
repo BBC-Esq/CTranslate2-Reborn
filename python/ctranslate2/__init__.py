@@ -182,6 +182,42 @@ def _load_cuda_libraries():
 _load_cuda_libraries()
 del _load_cuda_libraries
 
+
+def _warn_about_upstream_package(site_dir=None):
+    # Upstream's "ctranslate2" distribution installs this same module, and pip installs it
+    # next to ctranslate2-reborn for any package that depends on it. Each one then overwrites
+    # the other's files, so warn when both are recorded in the folder this module came from.
+    import os
+    import warnings
+
+    if site_dir is None:
+        site_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        names = os.listdir(site_dir)
+    except OSError:
+        return
+    names = [name.lower() for name in names if name.endswith(".dist-info")]
+    upstream = [name for name in names if name.startswith("ctranslate2-")]
+    reborn = [name for name in names if name.startswith("ctranslate2_reborn-")]
+    if not upstream or not reborn:
+        return
+    warnings.warn(
+        "Both ctranslate2-reborn and upstream's ctranslate2 (%s) are installed in %s. "
+        "They install the same module, so its files may be mixed. To use "
+        "ctranslate2-reborn, run 'pip uninstall -y ctranslate2' and then "
+        "'pip install --force-reinstall --no-deps ctranslate2-reborn==%s'."
+        % (
+            upstream[0][len("ctranslate2-") : -len(".dist-info")],
+            site_dir,
+            __version__,
+        ),
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
+
+_warn_about_upstream_package()
+
 # converters and specs import torch (and, for converters, transformers) at module level.
 # Those dependencies are only needed to convert models, not to run inference, so import
 # these submodules on first use to keep "import ctranslate2" free of them.

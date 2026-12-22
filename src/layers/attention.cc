@@ -458,7 +458,8 @@ namespace ctranslate2 {
       , _relative_position_keys(model.get_variable_if_exists(scope + "/relative_position_keys"))
       , _relative_asymmetric_position_keys(model.get_variable_if_exists(scope + "/relative_asymmetric_position_keys"))
       , _relative_position_values(model.get_variable_if_exists(scope + "/relative_position_values"))
-      , _absolute_window(model.get_flag_with_default(scope + "/absolute_window", false))
+      , _absolute_window(model.get_flag_with_default(scope + "/absolute_window", false)
+                         && !trimmed_cache_window(model, scope, self_attention, is_decoder))
       , _attn_logit_softcapping(model.get_attribute_with_default<float>(
                                  scope + "/attn_logit_softcapping", 0.f))
       , _merge_time_and_head_dims(_multi_query
@@ -497,6 +498,25 @@ namespace ctranslate2 {
           scope + "/relative_attention_max_distance");
       else
         _maximum_relative_position = 0;
+    }
+
+    dim_t MultiHeadAttention::trimmed_cache_window(const models::Model& model,
+                                                   const std::string& scope,
+                                                   bool self_attention,
+                                                   bool is_decoder) {
+      // An absolute window masks the scores of every query against every earlier key, so a prompt
+      // of N tokens needs N x N scores per head. Decoder self-attention gets the same result
+      // from a cache that keeps the keys of the last window only, as for a decoder-wide window:
+      // the decoder then fills the cache in chunks. The Metal backend and merged attention keep
+      // the mask.
+      if (!self_attention
+          || !is_decoder
+          || model.device() == Device::MPS
+          || !model.get_flag_with_default(scope + "/absolute_window", false)
+          || model.get_variable_if_exists(scope + "/memory_kv/weight")
+          || model.get_variable_if_exists(scope + "/memory_kv/weight_packed"))
+        return 0;
+      return std::max(model.get_attribute_with_default<int32_t>(scope + "/sliding_window", 0), 0);
     }
 
     DataType MultiHeadAttention::output_type() const {

@@ -52,6 +52,13 @@ namespace ctranslate2 {
         return bool(_memory_kv);
       }
 
+      // The window of a decoder self-attention layer whose absolute window is applied with a
+      // cache trimmed to the window instead of a mask over every key, or 0 for other layers.
+      static dim_t trimmed_cache_window(const models::Model& model,
+                                        const std::string& scope,
+                                        bool self_attention,
+                                        bool is_decoder);
+
       void forward_merged(const StorageView& queries,
                           const StorageView* memory,
                           const StorageView* memory_lengths_mask,

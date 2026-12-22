@@ -539,6 +539,22 @@ namespace ctranslate2 {
       return std::make_unique<Alibi>(use_positive_positions, scale_alibi);
     }
 
+    // The window that bounds the chunks a long prompt fills the cache in: the decoder's own, or
+    // the largest absolute window that its layers apply with a trimmed cache.
+    static dim_t get_sliding_window(const models::Model& model, const std::string& scope) {
+      dim_t window = model.get_attribute_with_default<int32_t>(scope + "/sliding_window", 0);
+      if (window > 0)
+        return window;
+      for (size_t i = 0; ; ++i) {
+        const std::string attention_scope = scope + "/layer_" + std::to_string(i) + "/self_attention";
+        if (!model.layer_exists(attention_scope))
+          break;
+        window = std::max(window, MultiHeadAttention::trimmed_cache_window(
+                            model, attention_scope, /*self_attention=*/true, /*is_decoder=*/true));
+      }
+      return window;
+    }
+
     TransformerDecoder::TransformerDecoder(const models::Model& model, const std::string& scope)
       : Decoder(model.device())
       , _num_heads(model.get_attribute_with_default<int32_t>(scope + "/num_heads", 8))
@@ -566,7 +582,7 @@ namespace ctranslate2 {
                           : build_position_encoder(model, scope + "/position_encodings", _embeddings))
       , _with_encoder_attention(_layers.front()->has_cross_attention())
       , _proj(model, scope + "/projection")
-      , _sliding_window(model.get_attribute_with_default<int32_t>(scope + "/sliding_window", 0))
+      , _sliding_window(get_sliding_window(model, scope))
       , _tensor_parallel(model.tensor_parallel())
       , _final_logit_softcapping(model.get_attribute_with_default<float>(scope + "/final_logit_softcapping", 0.f))
       , _shared_position_bias(has_shared_position_bias(model, scope, _layers.size())) {
@@ -574,7 +590,7 @@ namespace ctranslate2 {
       size_t flash_fallback_layers = 0;
       for (size_t i = 0; i < _layers.size(); ++i) {
         const auto attention_scope = scope + "/layer_" + std::to_string(i) + "/self_attention";
-        if (_sliding_window > 0
+        if (model.get_attribute_with_default<int32_t>(scope + "/sliding_window", 0) > 0
             && model.get_flag_with_default(attention_scope + "/absolute_window", false))
           throw std::invalid_argument(
             "Decoder sliding_window cannot be combined with absolute layer windows");

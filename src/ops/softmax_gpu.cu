@@ -277,8 +277,9 @@ namespace ctranslate2 {
       const cuda::index_t size = lengths ? lengths[row] : cols;
       // With a sliding window, only the last window positions before size are in range.
       const cuda::index_t start = lengths && window > 0 && size > window ? size - window : 0;
-      input += row * cols;
-      output += row * cols;
+      // The offset of a row can pass 32 bits (the attention scores of a long prompt).
+      input += static_cast<size_t>(row) * cols;
+      output += static_cast<size_t>(row) * cols;
 
       float values[values_per_thread];
       float max_value = -softmax_max_float;
@@ -378,8 +379,9 @@ namespace ctranslate2 {
       const cuda::index_t size = lengths ? lengths[row] : cols;
       // With a sliding window, only the last window positions before size are in range.
       const cuda::index_t start = lengths && window > 0 && size > window ? size - window : 0;
-      input += row * cols;
-      output += row * cols;
+      // The offset of a row can pass 32 bits (the attention scores of a long prompt).
+      input += static_cast<size_t>(row) * cols;
+      output += static_cast<size_t>(row) * cols;
 
       float values[values_per_thread];
       float max_value = -softmax_max_float;

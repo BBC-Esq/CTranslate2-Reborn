@@ -4760,6 +4760,28 @@ TEST(OpTest, SoftMaxCUDARowOffsetPast32Bits) {
   EXPECT_EQ(values, std::vector<float>(cols, 1.f / cols));
 }
 
+TEST(OpTest, SoftMaxCUDARowOffsetPast32BitsShortAndLongRows) {
+  SKIP_IF_NO_DEVICE(Device::CUDA);
+  // The test above takes the kernel for rows of up to 8192 values; rows of up to 1024 values
+  // and longer rows each have their own.
+  for (const dim_t cols : {dim_t(1024), dim_t(16384)}) {
+    SCOPED_TRACE(cols);
+    const dim_t rows = (dim_t(1) << 32) / cols + 1;
+    StorageView x(DataType::FLOAT16, Device::CUDA);
+    try {
+      x = StorageView({rows, cols}, DataType::FLOAT16, Device::CUDA);  // about 8.6 GB
+    } catch (const std::exception&) {
+      GTEST_SKIP() << "Not enough GPU memory for a softmax input past 2^32 elements.";
+    }
+    x.zero();
+    ops::SoftMax()(x);
+    StorageView last_row(DataType::FLOAT16, Device::CUDA);
+    ops::Slide(0, rows - 1, 1)(x, last_row);
+    const auto values = last_row.to_float32().to(Device::CPU).to_vector<float>();
+    EXPECT_EQ(values, std::vector<float>(cols, 1.f / cols));
+  }
+}
+
 TEST(OpTest, AlibiAddCUDARowOffsetPast32Bits) {
   SKIP_IF_NO_DEVICE(Device::CUDA);
   // Same shape as above, laid out as {batch, heads, query_len, key_len}.

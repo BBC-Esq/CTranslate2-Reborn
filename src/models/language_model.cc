@@ -492,6 +492,7 @@ namespace ctranslate2 {
       }
 
       auto& decoder = *_decoder;
+      decoder.check_input_ids(ids);
 
       auto state = decoder.initial_state(/*iterative_decoding=*/false);
 

@@ -590,6 +590,12 @@ def test_transformers_qwen3_embedding(tmp_dir, device, architecture):
     pooler_output = _to_numpy(encoder.forward_batch(batch).pooler_output, device)
     np.testing.assert_allclose(pooler_output, expected, rtol=1e-4, atol=1e-5)
 
+    # The embeddings lookup does not check bounds, so these ids must be refused before it.
+    vocabulary_size = base_model.config.vocab_size
+    for token_id in (vocabulary_size, 10**9):
+        with pytest.raises(ValueError, match="outside the vocabulary"):
+            encoder.forward_batch([[5, token_id]])
+
 
 @test_utils.only_on_linux
 def test_transformers_qwen3_embedding_rejects_extra_layers(tmp_dir):

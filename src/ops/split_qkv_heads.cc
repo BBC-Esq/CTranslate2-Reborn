@@ -14,7 +14,8 @@ namespace ctranslate2 {
     void SplitQKVHeads::operator()(const StorageView& input,
                                    StorageView& queries,
                                    StorageView& keys,
-                                   StorageView& values) const {
+                                   StorageView& values,
+                                   StorageView* gates) const {
       PROFILE("SplitQKVHeads");
       if (input.rank() != 3)
         throw std::invalid_argument("SplitQKVHeads: expected an input of rank 3, got rank "
@@ -22,7 +23,7 @@ namespace ctranslate2 {
 
       const dim_t batch_size = input.dim(0);
       const dim_t time = input.dim(1);
-      const dim_t total_heads = _num_heads + 2 * _num_heads_kv;
+      const dim_t total_heads = (gates ? 2 : 1) * _num_heads + 2 * _num_heads_kv;
       if (input.dim(2) % total_heads != 0)
         throw std::invalid_argument("SplitQKVHeads: the input depth " + std::to_string(input.dim(2))
                                     + " is not divisible by the number of heads "
@@ -32,9 +33,11 @@ namespace ctranslate2 {
       queries.resize({batch_size, _num_heads, time, head_dim});
       keys.resize({batch_size, _num_heads_kv, time, head_dim});
       values.resize({batch_size, _num_heads_kv, time, head_dim});
+      if (gates)
+        gates->resize({batch_size, time, _num_heads * head_dim});
 
       DEVICE_AND_FLOAT_DISPATCH("SplitQKVHeads", input.device(), input.dtype(),
-                                (compute<D, T>(input, queries, keys, values)));
+                                (compute<D, T>(input, queries, keys, values, gates)));
     }
 
   }

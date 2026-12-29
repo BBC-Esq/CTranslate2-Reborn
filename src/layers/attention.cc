@@ -800,14 +800,8 @@ namespace ctranslate2 {
             replicate_heads(keys_proj, _num_heads / _num_heads_kv);
             replicate_heads(values_proj, _num_heads / _num_heads_kv);
           } else {
-            if (_output_gate) {
-              split_projection();
-              split_heads(queries_proj, _num_heads);
-              split_heads(keys_proj, _num_heads_kv);
-              split_heads(values_proj, _num_heads_kv);
-            } else {
-              ops::SplitQKVHeads(_num_heads, _num_heads_kv)(fused_proj, queries_proj, keys_proj, values_proj);
-            }
+            ops::SplitQKVHeads(_num_heads, _num_heads_kv)(fused_proj, queries_proj, keys_proj, values_proj,
+                                                          _output_gate ? &gate : nullptr);
 
             rotary_applied = apply_qk_norm_and_rotary(queries_proj, keys_proj, offset);
             if (!rotary_applied)

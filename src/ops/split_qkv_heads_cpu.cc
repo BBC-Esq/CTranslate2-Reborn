@@ -13,21 +13,29 @@ namespace ctranslate2 {
     void SplitQKVHeads::compute(const StorageView& input,
                                 StorageView& queries,
                                 StorageView& keys,
-                                StorageView& values) const {
+                                StorageView& values,
+                                StorageView* gates) const {
       const dim_t time = input.dim(1);
       const dim_t head_dim = queries.dim(3);
-      const dim_t total_heads = _num_heads + 2 * _num_heads_kv;
+      const dim_t qkv_heads = _num_heads + 2 * _num_heads_kv;
+      const dim_t total_heads = qkv_heads + (gates ? _num_heads : 0);
       const T* x = input.data<T>();
       T* q = queries.data<T>();
       T* k = keys.data<T>();
       T* v = values.data<T>();
+      T* g = gates ? gates->data<T>() : nullptr;
 
-      // Each (batch, time) row holds the query heads, then the key heads, then the value heads.
+      // Each (batch, time) row holds the query heads, then the key heads, then the value heads, then
+      // the gates.
       cpu::parallel_for(0, input.dim(0) * time, 1, [&](dim_t begin, dim_t end) {
         for (dim_t row = begin; row < end; ++row) {
           const dim_t b = row / time;
           const dim_t t = row % time;
-          for (dim_t h = 0; h < total_heads; ++h) {
+          if (g) {
+            const T* src = x + (row * total_heads + qkv_heads) * head_dim;
+            std::copy(src, src + _num_heads * head_dim, g + row * _num_heads * head_dim);
+          }
+          for (dim_t h = 0; h < qkv_heads; ++h) {
             T* output = q;
             dim_t num_heads = _num_heads;
             dim_t head = h;
@@ -52,7 +60,8 @@ namespace ctranslate2 {
     SplitQKVHeads::compute<Device::CPU, T>(const StorageView&,          \
                                            StorageView&,                \
                                            StorageView&,                \
-                                           StorageView&) const;
+                                           StorageView&,                \
+                                           StorageView*) const;
 
     DECLARE_IMPL(float)
 
@@ -63,15 +72,21 @@ namespace ctranslate2 {
                                                           const dim_t num_heads_kv,
                                                           StorageView& queries,
                                                           StorageView& keys,
-                                                          StorageView& values) {
+                                                          StorageView& values,
+                                                          StorageView* gates) {
       const dim_t batch_size = input.dim(0);
       const dim_t time = input.dim(1);
-      const dim_t head_dim = input.dim(2) / (num_heads + 2 * num_heads_kv);
+      const dim_t head_dim = queries.dim(3);
       StorageView q(input.dtype(), input.device());
       StorageView k(input.dtype(), input.device());
       StorageView v(input.dtype(), input.device());
-      const Split split_op(2, {num_heads * head_dim, num_heads_kv * head_dim, num_heads_kv * head_dim});
-      split_op(input, q, k, v);
+      std::vector<dim_t> sizes{num_heads * head_dim, num_heads_kv * head_dim, num_heads_kv * head_dim};
+      std::vector<StorageView*> outputs{&q, &k, &v};
+      if (gates) {
+        sizes.push_back(num_heads * head_dim);
+        outputs.push_back(gates);
+      }
+      Split(2, sizes)(input, outputs);
       q.reshape({batch_size, time, num_heads, head_dim});
       k.reshape({batch_size, time, num_heads_kv, head_dim});
       v.reshape({batch_size, time, num_heads_kv, head_dim});
@@ -89,8 +104,9 @@ namespace ctranslate2 {
     void SplitQKVHeads::compute<Device::MPS, T>(const StorageView& input, \
                                                 StorageView& queries,   \
                                                 StorageView& keys,      \
-                                                StorageView& values) const { \
-      split_qkv_heads_with_ops(input, _num_heads, _num_heads_kv, queries, keys, values); \
+                                                StorageView& values,    \
+                                                StorageView* gates) const { \
+      split_qkv_heads_with_ops(input, _num_heads, _num_heads_kv, queries, keys, values, gates); \
     }
 
     DECLARE_MPS_IMPL(float)

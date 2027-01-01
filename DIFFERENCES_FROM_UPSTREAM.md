@@ -143,3 +143,9 @@ Four AWQ changes from upstream's development branch that are not in an upstream 
 - [Split the Phi-3 AWQ gate_up_proj on the GEMV output axis (#2290)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/570bd51a49ed5f848f544caf411ca7a44b401a33)
 - [Fix AWQ conversion on Transformers 5 - #2303 (#2305)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/1712cfe87cbefb0c93262a56c276fb5062b584c8)
 - [AWQ: add ROCm support, speed up CUDA, and reject unsupported CUDA GPUs (#2297)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/9d3092209185976600bc9fd26af0163f9e31c659)
+
+Three fixes added on 2027-01-01, also from upstream's development branch. With `include_prompt_in_result=False`, a batch that contained a prompt of one token returned tokens of the longer prompts in their results. Requesting alternatives with a `min_alternative_expansion_prob` that no token reaches ended the process, and now returns no hypotheses. When one batch of a request fails, the others are now waited for before the error is raised.
+
+- [Wait for already-submitted batch jobs before propagating exceptions (#2300)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/d83c6d28ff381dc67ac68919a8f03bd415dfe3f0)
+- [Fix crash with return_alternatives when no token reaches min_alternative_expansion_prob  (#2310)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/b8b3d66445465b73e6ee3d5fce13cfd8a5db9418)
+- [fix: exclude the prompt from the result when the batch has a prompt of length 1 (#2302)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/5260e3ef200643699e266bf0f2edbc4bf7a8440f)

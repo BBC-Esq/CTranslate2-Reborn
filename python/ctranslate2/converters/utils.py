@@ -87,6 +87,48 @@ def fuse_linear_prequant(spec, layers, axis):
         )
 
 
+# Position in a packed AWQ GEMM word of each of its 8 outputs.
+_AWQ_GEMM_POSITIONS = (0, 4, 1, 5, 2, 6, 3, 7)
+
+
+def _permute_awq_gemm_outputs(packed, indices):
+    """Reorders the outputs of a tensor that packs 8 of them in each 32-bit word."""
+    import torch
+
+    shifts = 4 * torch.tensor(_AWQ_GEMM_POSITIONS)
+    values = (packed.unsqueeze(-1) >> shifts) & 0xF
+    values = values.flatten(1)[:, indices].unflatten(1, (-1, 8)).to(torch.int64)
+    words = (values << shifts).sum(-1)
+    return torch.where(words >= 2**31, words - 2**32, words).to(packed.dtype)
+
+
+def permute_linear_outputs(spec, permutation, quant_type):
+    """Applies the same permutation to each block of outputs (e.g. to each head)."""
+    from ctranslate2.specs import common_spec
+
+    size = len(permutation)
+    # AWQ checkpoints can leave some layers unquantized.
+    packed = not isinstance(spec.weight_zero, str)
+    gemm = packed and quant_type == common_spec.Quantization.AWQ_GEMM
+    outputs = spec.weight_scale.shape[1] if gemm else spec.weight.shape[0]
+    indices = [
+        start + index for start in range(0, outputs, size) for index in permutation
+    ]
+
+    if gemm:
+        spec.weight = _permute_awq_gemm_outputs(spec.weight, indices)
+        spec.weight_zero = _permute_awq_gemm_outputs(spec.weight_zero, indices)
+        spec.weight_scale = spec.weight_scale[:, indices]
+    else:
+        spec.weight = spec.weight[indices]
+        if packed:
+            spec.weight_zero = spec.weight_zero[indices]
+            spec.weight_scale = spec.weight_scale[indices]
+
+    if spec.has_bias():
+        spec.bias = spec.bias[indices]
+
+
 def permute_for_sliced_rotary(weight, num_heads, rotary_dim=None):
     """Permutes the weight to use the sliced rotary implementation."""
     if rotary_dim is not None:

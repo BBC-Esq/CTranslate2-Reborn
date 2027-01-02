@@ -97,3 +97,43 @@ def test_gemma4_sliding_window_prefill_and_generation(tmp_path):
             atol=1e-5,
             rtol=1e-5,
         )
+
+
+@pytest.mark.parametrize("version", ["gemm", "gemv"])
+def test_permute_awq_outputs(version):
+    """The global layers reorder the outputs of each head, which AWQ packs."""
+    import torch
+
+    from ctranslate2.converters import utils
+    from ctranslate2.specs import common_spec
+
+    gemm = version == "gemm"
+    inputs, outputs, groups = 64, 48, 2
+    permutation = [0, 1, 8, 9, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15]
+    order = [start + i for start in (0, 16, 32) for i in permutation]
+
+    def pack(values):
+        if not gemm:
+            return torch.from_numpy(values.astype(np.int32))
+        words = np.zeros((values.shape[0], outputs // 8), dtype=np.uint32)
+        for position, output in enumerate((0, 2, 4, 6, 1, 3, 5, 7)):
+            words |= values[:, output::8].astype(np.uint32) << np.uint32(4 * position)
+        return torch.from_numpy(words.view(np.int32).copy())
+
+    rng = np.random.default_rng(0)
+    shape = (lambda n: (n, outputs)) if gemm else (lambda n: (outputs, n))
+    weight = rng.integers(0, 16, shape(inputs))
+    zero = rng.integers(0, 16, shape(groups))
+    scale = rng.random(shape(groups), dtype=np.float32)
+
+    spec = common_spec.LinearSpec()
+    spec.weight, spec.weight_zero = pack(weight), pack(zero)
+    spec.weight_scale = torch.from_numpy(scale)
+    quant_type = getattr(common_spec.Quantization, "AWQ_" + version.upper())
+    utils.permute_linear_outputs(spec, permutation, quant_type)
+
+    index = (slice(None), order) if gemm else order
+    np.testing.assert_array_equal(spec.weight.numpy(), pack(weight[index]).numpy())
+    np.testing.assert_array_equal(spec.weight_zero.numpy(), pack(zero[index]).numpy())
+    np.testing.assert_array_equal(spec.weight_scale.numpy(), scale[index])
+    assert spec.weight.dtype == torch.int32

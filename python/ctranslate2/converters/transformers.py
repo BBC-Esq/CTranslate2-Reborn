@@ -3250,6 +3250,12 @@ class Gemma4Loader(ModelLoader):
                     split_layers[2], layer.self_attn.v_proj, quant_type=quant_type
                 )
 
+            # Apply the partial-RoPE permutation to the Q/K outputs (and the norm gammas
+            # below); V is left untouched because it is not RoPE-rotated.
+            if is_full_attn and partial_perm is not None:
+                for linear_spec in split_layers[:2]:
+                    utils.permute_linear_outputs(linear_spec, partial_perm, quant_type)
+
             if quant_type == common_spec.Quantization.CT2:
                 utils.fuse_linear(layer_spec.self_attention.linear[0], split_layers)
             else:
@@ -3258,16 +3264,7 @@ class Gemma4Loader(ModelLoader):
                     layer_spec.self_attention.linear[0], split_layers, cc_dim
                 )
 
-            # Apply the partial-RoPE permutation to Q/K rows of the fused QKV (and
-            # the norm gammas); V rows are left untouched (V is not RoPE-rotated).
             if is_full_attn and partial_perm is not None:
-                fused = layer_spec.self_attention.linear[0].weight
-                q_rows = split_layers[0].weight.shape[0]
-                k_rows = split_layers[1].weight.shape[0]
-                qk = fused[: q_rows + k_rows].view(-1, ghd, fused.shape[1])
-                fused[: q_rows + k_rows] = qk[:, partial_perm, :].reshape(
-                    q_rows + k_rows, fused.shape[1]
-                )
                 for norm_spec in (
                     layer_spec.self_attention.q_norm,
                     layer_spec.self_attention.k_norm,

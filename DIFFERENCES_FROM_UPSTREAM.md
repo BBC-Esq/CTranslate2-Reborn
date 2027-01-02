@@ -164,3 +164,5 @@ Upstream needs GPTQModel or AutoAWQ to convert an AWQ model, and with Transforme
 - [Accept unquantized and ignored layers in AWQ checkpoints](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/12985a3a65a746a02a48854640756c0dfc42c39e)
 - [Fix int8 products rejected by cuBLAS 13.4](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/a23a0510650e675ec9f6446b1d9b97ba89e5029b)
 - [Fix converting AWQ checkpoints of Gemma 4](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/636dc5d0371f62d9763a7075fb0a863a5bdd23a8)
+- [Fix running Phi-3 and Phi-4 in 16-bit and int8 types](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/13f631f8b808daf89a0eb41d73865a0057c27e1a)
+- [Read AWQ checkpoints with the layer names of GPTQModel 7](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/7f0c1944833d8c222f5d92d7700f725d09e4367b)

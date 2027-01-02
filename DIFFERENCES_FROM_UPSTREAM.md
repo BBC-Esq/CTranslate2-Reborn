@@ -149,3 +149,9 @@ Three fixes added on 2027-01-01, also from upstream's development branch. With `
 - [Wait for already-submitted batch jobs before propagating exceptions (#2300)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/d83c6d28ff381dc67ac68919a8f03bd415dfe3f0)
 - [Fix crash with return_alternatives when no token reaches min_alternative_expansion_prob  (#2310)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/b8b3d66445465b73e6ee3d5fce13cfd8a5db9418)
 - [fix: exclude the prompt from the result when the batch has a prompt of length 1 (#2302)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/5260e3ef200643699e266bf0f2edbc4bf7a8440f)
+
+## AWQ conversion with Transformers 5 (2027-01-01)
+
+Transformers 5 loads AWQ models through the GPTQModel package, and imports it at a point where that import fails, so the conversion stopped even with upstream's fix above. The converter now imports it first. GPTQModel still has to be installed.
+
+- [Import GPTQModel before loading AWQ models on Transformers 5](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/46b6e2366209fc665f663f9c8289f995d0ca23d4)

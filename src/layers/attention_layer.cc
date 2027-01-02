@@ -208,10 +208,12 @@ namespace ctranslate2 {
       , _rotary_op(dim, interleave, round_products)
       , _transpose(transpose)
     {
-      if (_rotary_scaling_long_factor && _rotary_scaling_long_factor->device() != Device::CPU)
-        _rotary_scaling_long_factor = std::make_unique<StorageView>(_rotary_scaling_long_factor->to(Device::CPU));
-      if (_rotary_scaling_short_factor && _rotary_scaling_short_factor->device() != Device::CPU)
-        _rotary_scaling_short_factor = std::make_unique<StorageView>(_rotary_scaling_short_factor->to(Device::CPU));
+      // The factors are read on the CPU in FP32, but models converted to a 16-bit type store
+      // them in that type.
+      for (auto* factor : {&_rotary_scaling_long_factor, &_rotary_scaling_short_factor}) {
+        if (*factor)
+          *factor = std::make_unique<StorageView>((*factor)->to(Device::CPU).to_float32());
+      }
     }
 
     void RotaryEmbeddings::apply(StorageView& x, const dim_t offset, bool fa2) {

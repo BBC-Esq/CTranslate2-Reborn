@@ -322,7 +322,9 @@ namespace ctranslate2 {
     }
 
     bool Model::is_convertible(const StorageView& variable, const std::string& name) const {
-      return !variable.is_scalar() && name.find("_scale") == std::string::npos;
+      return (!variable.is_scalar()
+              && name.find("_scale") == std::string::npos
+              && name.find("rotary_scaling_") == std::string::npos);
     }
 
     void Model::ensure_dtype(const std::string& name,

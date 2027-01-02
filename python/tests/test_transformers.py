@@ -2716,6 +2716,57 @@ def test_awq_phi3(tmp_path, version, group_size):
     )
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("quantization", ["float16", "bfloat16", "int8_bfloat16"])
+def test_phi3_scaling_factors_keep_their_precision(tmp_path, device, quantization):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from ctranslate2.converters.transformers import Phi3Loader
+
+    if device == "cuda" and not ctranslate2.get_cuda_device_count():
+        pytest.skip("Requires a GPU")
+
+    torch.manual_seed(0)
+    config = transformers.Phi3Config(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=128,
+        original_max_position_embeddings=32,
+        pad_token_id=0,
+        rope_scaling={
+            "type": "longrope",
+            "long_factor": [1.0 + 0.3003 * i for i in range(16)],
+            "short_factor": [1.0 + 0.1003 * i for i in range(16)],
+        },
+    )
+    model = transformers.Phi3ForCausalLM(config).eval()
+    spec = Phi3Loader().get_model_spec(model)
+    tokens = [str(i) for i in range(64)]
+    spec.register_vocabulary(tokens)
+    spec.config.bos_token, spec.config.eos_token = "0", "1"
+    spec.config.unk_token = "2"
+    spec.validate()
+    spec.optimize(quantization=quantization)
+    factors = spec.variables()[
+        "decoder/layer_0/self_attention/rotary_scaling_long_factor"
+    ]
+    assert factors.dtype == "float32"
+    spec.save(str(tmp_path))
+
+    for compute_type in ("default", "float32", "int8"):
+        generator = ctranslate2.Generator(
+            str(tmp_path), device=device, compute_type=compute_type
+        )
+        for length in (16, 48):  # Uses the short, then the long factors.
+            output = generator.forward_batch([tokens[3 : 3 + length]])
+            output = output.to_device(ctranslate2.Device.cpu)
+            assert np.isfinite(np.array(output.to(ctranslate2.DataType.float32))).all()
+
+
 @pytest.mark.parametrize("unquantized", ["qkv", "q"])
 def test_awq_unquantized_layers(tmp_path, unquantized):
     torch = pytest.importorskip("torch")

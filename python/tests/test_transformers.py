@@ -2471,10 +2471,12 @@ def test_phi3_awq_splits_gate_up_proj_on_the_output_axis(version):
 
     from ctranslate2.converters.transformers import Phi3Loader
 
+    group_size = 32 if version == "gemm" else 64
+
     class FakeAwqLinear(torch.nn.Module):
         """AWQ layout: GEMM stores the output features on axis 1, GEMV on axis 0."""
 
-        def __init__(self, in_features, out_features, group_size=32, bits=4):
+        def __init__(self, in_features, out_features, bits=4):
             super().__init__()
             pack = 32 // bits
             if version == "gemm":
@@ -2486,7 +2488,7 @@ def test_phi3_awq_splits_gate_up_proj_on_the_output_axis(version):
             else:
                 shapes = {
                     "qweight": (out_features, in_features // pack),
-                    "qzeros": (out_features, in_features // group_size // pack),
+                    "qzeros": (out_features, -(-in_features // group_size // pack)),
                     "scales": (out_features, in_features // group_size),
                 }
             for name, shape in shapes.items():
@@ -2509,7 +2511,7 @@ def test_phi3_awq_splits_gate_up_proj_on_the_output_axis(version):
     )
     model = transformers.Phi3ForCausalLM(config).eval()
     model.config.quantization_config = transformers.AwqConfig(
-        version=version, group_size=32, bits=4
+        version=version, group_size=group_size, bits=4
     )
     qkv_out = config.num_attention_heads * config.head_dim + 2 * (
         config.num_key_value_heads * config.head_dim

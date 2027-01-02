@@ -1,5 +1,7 @@
 """Qwen3.5/3.8 dense (gated DeltaNet + gated attention) on a tiny model."""
 
+import types
+
 import numpy as np
 import pytest
 
@@ -32,7 +34,7 @@ def _config(**kwargs):
         linear_value_head_dim=8,
         linear_conv_kernel_dim=4,
         layer_types=["linear_attention"] * 3 + ["full_attention"],
-        max_position_embeddings=256,
+        max_position_embeddings=2048,
         rope_parameters={
             "rope_type": "default",
             "rope_theta": 10000.0,
@@ -267,3 +269,110 @@ def test_dtype_matrix(tmp_path, device, quantization, compute_type):
     assert actual.shape == (len(ids), VOCAB)
     assert np.isfinite(actual).all()
     assert len(_generate(generator, [ids[:5]], 8)[0]) == 8
+
+
+def _unpack_awq(qweight, qzeros, scales, version, group_size):
+    """Returns the float weight [outputs, inputs] of packed AWQ tensors."""
+
+    def unpack(words, order):
+        return torch.stack([(words >> (4 * i)) & 15 for i in order], dim=-1).flatten(-2)
+
+    if version == "gemm":
+        # Each word holds 8 outputs.
+        order = (0, 4, 1, 5, 2, 6, 3, 7)
+        weight, zeros = unpack(qweight, order), unpack(qzeros, order)
+        groups = torch.arange(weight.shape[0]) // group_size
+        return ((weight - zeros[groups]) * scales[groups]).T.contiguous()
+    # Each word holds 8 inputs.
+    weight, zeros = unpack(qweight, range(8)), unpack(qzeros, range(8))
+    groups = torch.arange(weight.shape[1]) // group_size
+    return (weight - zeros[:, groups]) * scales[:, groups]
+
+
+@pytest.mark.skipif(
+    not ctranslate2.get_cuda_device_count(), reason="The AWQ kernels require CUDA"
+)
+@pytest.mark.parametrize("version,group_size", [("gemm", 32), ("gemv", 64)])
+def test_awq_matches_unpacked_weights(tmp_path, version, group_size):
+    import json
+
+    from safetensors.torch import save_file
+
+    config = _config(
+        hidden_size=128,
+        intermediate_size=256,
+        head_dim=32,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+    )
+    model = transformers.Qwen3_5ForCausalLM(config).eval()
+    _randomize(model, 11)
+    generator = torch.Generator().manual_seed(5)
+    skipped = ("in_proj_a", "in_proj_b", "lm_head")
+    tensors = {k: v.half().contiguous() for k, v in model.state_dict().items()}
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear) or name.endswith(skipped):
+            continue
+        outputs, inputs = module.weight.shape
+        groups = inputs // group_size
+        if version == "gemm":
+            shapes = (inputs, outputs // 8), (groups, outputs // 8), (groups, outputs)
+        else:
+            # The zero points are padded to 2 words for the kernel.
+            shapes = (outputs, inputs // 8), (outputs, 2), (outputs, 16)
+        qweight, qzeros = [
+            torch.randint(-(2**31), 2**31, shape, generator=generator).int()
+            for shape in shapes[:2]
+        ]
+        scales = (torch.rand(shapes[2], generator=generator) * 0.02 + 0.005).half()
+        del tensors[name + ".weight"]
+        tensors[name + ".qweight"] = qweight
+        tensors[name + ".qzeros"] = qzeros
+        tensors[name + ".scales"] = scales
+        module.weight.data = _unpack_awq(
+            qweight, qzeros, scales.float(), version, group_size
+        )
+
+    awq_path, float_path = tmp_path / "awq", tmp_path / "float"
+    config.save_pretrained(awq_path)
+    values = json.loads((awq_path / "config.json").read_text())
+    values["quantization_config"] = {
+        "quant_method": "awq",
+        "format": version,
+        "bits": 4,
+        "group_size": group_size,
+    }
+    values["architectures"] = ["Qwen3_5ForCausalLM"]
+    (awq_path / "config.json").write_text(json.dumps(values))
+    save_file(tensors, awq_path / "model.safetensors", metadata={"format": "pt"})
+    model.save_pretrained(float_path)
+
+    class Converter(ctranslate2.converters.TransformersConverter):
+        def load_tokenizer(self, *args, **kwargs):
+            tokenizer = types.SimpleNamespace(
+                get_vocab=lambda: {token: i for i, token in enumerate(TOKENS)},
+                bos_token="<bos>",
+                pad_token="<pad>",
+                eos_token="</s>",
+                unk_token="<unk>",
+            )
+            return tokenizer
+
+    Converter(str(awq_path)).convert(str(tmp_path / "awq-ct2"))
+    Converter(str(float_path)).convert(str(tmp_path / "float-ct2"))
+    ids = [_prompt(21), _prompt(1100)]  # Long inputs use another kernel.
+
+    def _run(name, compute_type):
+        generator_ = _generator(
+            tmp_path / name, device="cuda", compute_type=compute_type
+        )
+        return [_forward(generator_, prompt) for prompt in ids]
+
+    expected = _run("float-ct2", "float32")
+    float16 = _run("float-ct2", "float16")
+    awq = _run("awq-ct2", "default")
+    for actual, half, reference in zip(awq, float16, expected):
+        # The AWQ kernels run in FP16, so they round like the FP16 model does.
+        rounding = np.sqrt(np.mean((half - reference) ** 2))
+        error = np.sqrt(np.mean((actual - reference) ** 2))
+        assert error < 2 * rounding

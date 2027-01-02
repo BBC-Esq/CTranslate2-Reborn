@@ -122,7 +122,8 @@ class GatedDeltaNetAttentionSpec(model_spec.LayerSpec):
     """Gated DeltaNet token mixer (Qwen3.5 linear attention).
 
     ``in_proj`` fuses the projections in the order [qkv | z | b | a] and ``conv_kernel`` has
-    shape [channels, kernel]. ``a_log`` and ``dt_bias`` are per value head.
+    shape [channels, kernel]. ``a_log`` and ``dt_bias`` are per value head. AWQ checkpoints leave
+    b and a unquantized: ``in_proj`` is then [qkv | z] and ``gates_proj`` is [b | a].
     """
 
     def __init__(self, num_key_heads, num_value_heads, key_head_dim, value_head_dim):
@@ -132,6 +133,7 @@ class GatedDeltaNetAttentionSpec(model_spec.LayerSpec):
         self.value_head_dim = np.dtype("int32").type(value_head_dim)
         self.layer_norm = common_spec.LayerNormSpec(rms_norm=True)
         self.in_proj = common_spec.LinearSpec()
+        self.gates_proj = model_spec.OPTIONAL
         self.conv_kernel = None
         self.a_log = None
         self.dt_bias = None

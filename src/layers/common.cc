@@ -336,6 +336,9 @@ namespace ctranslate2 {
     }
 
     dim_t Dense::output_size() const {
+      // AWQ's GEMM format packs 8 outputs in each column of the transposed weight.
+      if (_qzero && _quant_method == models::QUANTIZATION_TYPE::AWQ_GEMM)
+        return _weight.dim(1) * 8;
       return _partial_weight ? _partial_weight.dim(0) : _weight.dim(0);
     }
 

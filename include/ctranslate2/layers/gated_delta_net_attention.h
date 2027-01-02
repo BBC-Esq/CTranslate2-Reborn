@@ -27,7 +27,9 @@ namespace ctranslate2 {
 
     private:
       const LayerNorm _layer_norm;
-      const Dense _in_proj;  // Output layout: [qkv | z | b | a].
+      const Dense _in_proj;  // Output layout: [qkv | z | b | a], or [qkv | z] with _gates_proj.
+      // AWQ checkpoints leave b and a unquantized, so they can't be fused with the others.
+      const std::unique_ptr<const Dense> _gates_proj;  // Output layout: [b | a].
       const Dense _out_proj;
       const dim_t _key_heads, _value_heads, _key_dim, _value_dim, _kernel;
       const dim_t _conv_channels;

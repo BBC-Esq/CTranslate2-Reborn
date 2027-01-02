@@ -3643,10 +3643,10 @@ class Qwen3_5Loader(Qwen3Loader):
 
     def get_model_spec(self, model):
         config = getattr(model.config, "text_config", model.config)
-        if getattr(model.config, "quantization_config", None):
-            raise NotImplementedError(
-                "Pre-quantized Qwen3.5 checkpoints are not supported"
-            )
+        awq_config = _get_awq_config(model.config)
+        quant_type = common_spec.Quantization.CT2
+        if awq_config is not None:
+            quant_type = _SUPPORTED_QUANTIZATION[awq_config.version]
         if config.attention_bias:
             raise NotImplementedError(
                 "Qwen3.5/3.8 checkpoints with attention_bias=True are not supported"
@@ -3673,9 +3673,15 @@ class Qwen3_5Loader(Qwen3Loader):
             num_heads_kv=config.num_key_value_heads,
             head_dim=head_dim,
             qk_norm=True,
+            quant_type=quant_type,
+            quant_group_size=awq_config.group_size if awq_config else None,
+            quant_bits=awq_config.bits if awq_config else None,
         )
         self.set_decoder(
-            spec.decoder, getattr(model.model, "language_model", model.model), config
+            spec.decoder,
+            getattr(model.model, "language_model", model.model),
+            config,
+            quant_type,
         )
         self.set_linear(spec.decoder.projection, model.lm_head)
         return spec
@@ -3701,7 +3707,42 @@ class Qwen3_5Loader(Qwen3Loader):
         spec.gamma = layer_norm.weight
         spec.layer_norm_use_residual = True
 
-    def set_decoder(self, spec, module, config):
+    def _set_awq_gated_attention(self, spec, module, config, quant_type):
+        gemm = quant_type == common_spec.Quantization.AWQ_GEMM
+        axis = 1 if gemm else 0
+        query, key, value, gate = [common_spec.LinearSpec() for _ in range(4)]
+        # q_proj outputs are [heads, (query | gate), head_dim]. Whole heads can be moved in the
+        # packed tensors, since each word holds 8 consecutive outputs (GEMM) or one output.
+        for name, source in (
+            ("weight", module.q_proj.qweight),
+            ("weight_scale", module.q_proj.scales),
+            ("weight_zero", module.q_proj.qzeros),
+        ):
+            heads = source.chunk(2 * config.num_attention_heads, dim=axis)
+            setattr(query, name, torch.cat(heads[0::2], dim=axis))
+            setattr(gate, name, torch.cat(heads[1::2], dim=axis))
+        self.set_linear(key, module.k_proj, quant_type=quant_type)
+        self.set_linear(value, module.v_proj, quant_type=quant_type)
+        utils.fuse_linear_prequant(spec, [query, key, value, gate], axis)
+
+    def _set_awq_linear_attention(self, spec, module, quant_type):
+        layers = [common_spec.LinearSpec() for _ in range(2)]
+        self.set_linear(layers[0], module.in_proj_qkv, quant_type=quant_type)
+        self.set_linear(layers[1], module.in_proj_z, quant_type=quant_type)
+        utils.fuse_linear_prequant(
+            spec.in_proj,
+            layers,
+            1 if quant_type == common_spec.Quantization.AWQ_GEMM else 0,
+        )
+        spec.gates_proj = common_spec.LinearSpec()
+        spec.gates_proj.weight = torch.cat(
+            [module.in_proj_b.weight, module.in_proj_a.weight]
+        )
+
+    def set_decoder(
+        self, spec, module, config, quant_type=common_spec.Quantization.CT2
+    ):
+        is_awq = quant_type != common_spec.Quantization.CT2
         spec.scale_embeddings = False
         self.set_embeddings(spec.embeddings, module.embed_tokens)
         self.set_layer_norm(spec.layer_norm, module.norm)
@@ -3712,9 +3753,15 @@ class Qwen3_5Loader(Qwen3Loader):
             self.set_layer_norm(
                 layer_spec.ffn.layer_norm, layer.post_attention_layernorm
             )
-            self.set_linear(layer_spec.ffn.linear_0, layer.mlp.gate_proj)
-            self.set_linear(layer_spec.ffn.linear_0_noact, layer.mlp.up_proj)
-            self.set_linear(layer_spec.ffn.linear_1, layer.mlp.down_proj)
+            self.set_linear(
+                layer_spec.ffn.linear_0, layer.mlp.gate_proj, quant_type=quant_type
+            )
+            self.set_linear(
+                layer_spec.ffn.linear_0_noact, layer.mlp.up_proj, quant_type=quant_type
+            )
+            self.set_linear(
+                layer_spec.ffn.linear_1, layer.mlp.down_proj, quant_type=quant_type
+            )
 
             if kind == "linear_attention":
                 module_ = layer.linear_attn
@@ -3727,19 +3774,22 @@ class Qwen3_5Loader(Qwen3Loader):
                 )
                 layer_spec.linear_attention = attn
                 self.set_layer_norm(attn.layer_norm, layer.input_layernorm)
-                attn.in_proj.weight = torch.cat(
-                    [
-                        module_.in_proj_qkv.weight,
-                        module_.in_proj_z.weight,
-                        module_.in_proj_b.weight,
-                        module_.in_proj_a.weight,
-                    ]
-                )
+                if is_awq:
+                    self._set_awq_linear_attention(attn, module_, quant_type)
+                else:
+                    attn.in_proj.weight = torch.cat(
+                        [
+                            module_.in_proj_qkv.weight,
+                            module_.in_proj_z.weight,
+                            module_.in_proj_b.weight,
+                            module_.in_proj_a.weight,
+                        ]
+                    )
                 attn.conv_kernel = module_.conv1d.weight.squeeze(1)
                 attn.a_log = module_.A_log.float()
                 attn.dt_bias = module_.dt_bias.float()
                 attn.norm.gamma = module_.norm.weight
-                self.set_linear(attn.out_proj, module_.out_proj)
+                self.set_linear(attn.out_proj, module_.out_proj, quant_type=quant_type)
                 delattr(layer, "linear_attn")
             elif kind == "full_attention":
                 module_ = layer.self_attn
@@ -3747,18 +3797,25 @@ class Qwen3_5Loader(Qwen3Loader):
                 self.set_layer_norm(attn.layer_norm, layer.input_layernorm)
                 self.set_layer_norm(attn.q_norm, module_.q_norm)
                 self.set_layer_norm(attn.k_norm, module_.k_norm)
-                # q_proj rows are [heads, (query | gate), head_dim].
-                q_proj = module_.q_proj.weight
-                query, gate = (
-                    q_proj.reshape(config.num_attention_heads, 2, config.head_dim, -1)
-                    .transpose(0, 1)
-                    .reshape(2, -1, q_proj.shape[-1])
-                )
-                attn.linear[0].weight = torch.cat(
-                    [query, module_.k_proj.weight, module_.v_proj.weight, gate]
-                )
+                if is_awq:
+                    self._set_awq_gated_attention(
+                        attn.linear[0], module_, config, quant_type
+                    )
+                else:
+                    # q_proj rows are [heads, (query | gate), head_dim].
+                    q_proj = module_.q_proj.weight
+                    query, gate = (
+                        q_proj.reshape(
+                            config.num_attention_heads, 2, config.head_dim, -1
+                        )
+                        .transpose(0, 1)
+                        .reshape(2, -1, q_proj.shape[-1])
+                    )
+                    attn.linear[0].weight = torch.cat(
+                        [query, module_.k_proj.weight, module_.v_proj.weight, gate]
+                    )
                 attn.output_gate = True
-                self.set_linear(attn.linear[1], module_.o_proj)
+                self.set_linear(attn.linear[1], module_.o_proj, quant_type=quant_type)
                 delattr(layer, "self_attn")
             else:
                 raise NotImplementedError("Qwen3.5 layer type '%s'" % kind)

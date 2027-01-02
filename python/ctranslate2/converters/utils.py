@@ -42,6 +42,15 @@ def fuse_linear(spec, layers):
 def fuse_linear_prequant(spec, layers, axis):
     if not layers:
         raise ValueError("Cannot fuse linear layers: at least one layer is required")
+    # AWQ checkpoints can leave some layers unquantized.
+    quantized = [not isinstance(layer.weight_zero, str) for layer in layers]
+    if not any(quantized):
+        fuse_linear(spec, layers)
+        return
+    if not all(quantized):
+        raise NotImplementedError(
+            "Cannot fuse quantized and unquantized linear layers of the same block"
+        )
     params = ["weight", "weight_scale", "weight_zero"]
     if isinstance(layers[0].weight, np.ndarray):
         concatenate = np.concatenate

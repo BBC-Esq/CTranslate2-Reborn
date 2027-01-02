@@ -2716,6 +2716,31 @@ def test_awq_phi3(tmp_path, version, group_size):
     )
 
 
+@pytest.mark.parametrize("unquantized", ["qkv", "q"])
+def test_awq_unquantized_layers(tmp_path, unquantized):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from safetensors.torch import save_file
+
+    tensors = _save_awq_model(tmp_path, "gemm", "Qwen3Config", "Qwen3ForCausalLM")
+    shapes = {"q": (64, 64), "k": (32, 64), "v": (32, 64)}
+    for key in unquantized:
+        prefix = "model.layers.0.self_attn.%s_proj." % key
+        for name in ("qweight", "qzeros", "scales"):
+            del tensors[prefix + name]
+        tensors[prefix + "weight"] = torch.rand(shapes[key])
+    save_file(tensors, tmp_path / "model.safetensors", metadata={"format": "pt"})
+
+    if unquantized != "qkv":
+        with pytest.raises(NotImplementedError, match="quantized and unquantized"):
+            _load_awq_spec(tmp_path)
+        return
+    first, second = _load_awq_spec(tmp_path).decoder.layer
+    assert tuple(first.self_attention.linear[0].weight.shape) == (128, 64)
+    assert first.self_attention.linear[0].weight.dtype == "float16"
+    assert second.self_attention.linear[0].weight.dtype == "int32"
+
+
 def test_awq_rejects_unknown_tensor_names(tmp_path):
     pytest.importorskip("transformers")
     from safetensors.torch import save_file

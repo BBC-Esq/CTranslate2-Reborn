@@ -113,10 +113,14 @@ def _get_awq_model_class(model_class, config, awq_config, tensor_names):
         model_class = model_class._model_mapping[type(config)]
 
     quant_type = _SUPPORTED_QUANTIZATION[awq_config.version]
+    # Some checkpoints have layers that Transformers ignores, such as the MTP layers of
+    # Qwen3.5.
+    ignored = getattr(model_class, "_keys_to_ignore_on_load_unexpected", None) or ()
     quantized = {
         _normalize_module_name(name[: -len(".qweight")])
         for name in tensor_names
         if name.endswith(".qweight")
+        and not any(re.search(pattern, name) for pattern in ignored)
     }
 
     group_size = awq_config.group_size

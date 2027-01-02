@@ -333,6 +333,9 @@ def test_awq_matches_unpacked_weights(tmp_path, version, group_size):
             qweight, qzeros, scales.float(), version, group_size
         )
 
+    # Transformers ignores the MTP layers of the released checkpoints.
+    tensors["mtp.layers.0.mlp.down_proj.qweight"] = torch.zeros(8, 8, dtype=torch.int32)
+
     awq_path, float_path = tmp_path / "awq", tmp_path / "float"
     config.save_pretrained(awq_path)
     values = json.loads((awq_path / "config.json").read_text())

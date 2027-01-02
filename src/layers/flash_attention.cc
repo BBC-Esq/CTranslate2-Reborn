@@ -26,7 +26,8 @@ namespace ctranslate2 {
                                              const Padder*,
                                              bool return_normalized_attention,
                                              StorageView*,
-                                             dim_t offset) const {
+                                             dim_t offset,
+                                             const StaticCache&) const {
       PROFILE("MultiHeadAttention");
       const Device device = queries.device();
       const DataType dtype = queries.dtype();

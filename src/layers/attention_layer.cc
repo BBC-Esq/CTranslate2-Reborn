@@ -405,10 +405,14 @@ namespace ctranslate2 {
       return 1.f / (factors->at<float>(index) * std::pow(_base, float(index * 2) / float(dim)));
     }
 
+    bool RotaryEmbeddings::updates_cached_keys(const dim_t offset, const dim_t length) const {
+      return !use_long_factors(offset) && use_long_factors(length);
+    }
+
     void RotaryEmbeddings::update_cached_keys(StorageView& keys,
                                               const dim_t offset,
                                               const dim_t length) const {
-      if (keys.empty() || use_long_factors(offset) || !use_long_factors(length))
+      if (keys.empty() || !updates_cached_keys(offset, length))
         return;
 
       // The cached keys were rotated with the short factors, but the next queries and keys use the

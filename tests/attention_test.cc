@@ -560,3 +560,213 @@ TEST_F(CrossAttentionTest, StandardMultiHeadAttention) {
   ASSERT_EQ(cached_keys.shape(), (Shape{BATCH, NUM_HEADS, V_LEN, D_HEAD}));
   ASSERT_EQ(cached_values.shape(), cached_keys.shape());
 }
+
+// A static cache writes the keys and values of each step in place into buffers that grow by
+// blocks of positions, and gives the same outputs as the cache that grows at each step,
+// including after the batches are reordered like in beam search.
+struct StaticCacheParams {
+  dim_t num_heads_kv;
+  bool multi_query;
+  dim_t window;
+  FloatType type;
+};
+
+class StaticCacheTest : public ::testing::TestWithParam<StaticCacheParams> {
+};
+
+static ComputeType float_compute_type(const DataType dtype) {
+  switch (dtype) {
+  case DataType::FLOAT16:
+    return ComputeType::FLOAT16;
+  case DataType::BFLOAT16:
+    return ComputeType::BFLOAT16;
+  default:
+    return ComputeType::FLOAT32;
+  }
+}
+
+TEST_P(StaticCacheTest, MatchesGrowingCache) {
+  constexpr dim_t NUM_HEADS = 4, D_HEAD = 16;
+  constexpr dim_t D_MODEL = NUM_HEADS * D_HEAD;
+  constexpr dim_t BATCH = 3, PROMPT = 5, STEPS = 20, BLOCK = 4, SEQUENCE_STEP = 14;
+  const StaticCacheParams params = GetParam();
+  const Device device = params.type.device;
+  const DataType dtype = params.type.dtype;
+  const float error = params.type.error;
+
+  const auto make_values = [](dim_t size, float seed) {
+    std::vector<float> values(size);
+    for (dim_t i = 0; i < size; ++i)
+      values[i] = 0.05f * std::sin(seed + 0.37f * i);
+    return values;
+  };
+  const auto make_input = [&](Shape shape, float seed) {
+    const dim_t size = compute_size(shape);
+    return StorageView(std::move(shape), make_values(size, seed)).to(device).to(dtype);
+  };
+
+  class SelfAttentionModel : public models::Model {
+  public:
+    SelfAttentionModel(dim_t num_heads_kv, bool multi_query, dim_t window, const std::vector<float>& qkv,
+                       const std::vector<float>& o, Device device, DataType dtype) {
+      register_variable("attn/linear_0/weight",
+                        StorageView({dim_t(qkv.size()) / D_MODEL, D_MODEL}, qkv));
+      register_variable("attn/linear_1/weight", StorageView({D_MODEL, NUM_HEADS * D_HEAD}, o));
+      if (multi_query)
+        register_variable("attn/multi_query", StorageView(static_cast<int8_t>(1)));
+      else
+        register_variable("attn/num_heads_kv", StorageView(static_cast<int32_t>(num_heads_kv)));
+      if (window > 0)
+        register_variable("attn/sliding_window", StorageView(static_cast<int32_t>(window)));
+      // Rotary embeddings that change their factors, and the cached keys, after 12 positions.
+      register_variable("attn/rotary_dim", StorageView(static_cast<int32_t>(D_HEAD)));
+      register_variable("attn/rotary_scaling_type", StorageView(static_cast<int8_t>(1)));
+      register_variable("attn/original_max_position_embeddings", StorageView(static_cast<int32_t>(12)));
+      register_variable("attn/rotary_scaling_long_factor", StorageView({D_HEAD / 2}, 2.f));
+      register_variable("attn/rotary_scaling_short_factor", StorageView({D_HEAD / 2}, 1.f));
+      set_compute_type(float_compute_type(dtype), device, 0, /*update_weight=*/true);
+      set_device(device, 0);
+    }
+  protected:
+    std::unique_ptr<Model> clone() const override { return nullptr; }
+  };
+
+  const dim_t qkv_rows = (NUM_HEADS + 2 * params.num_heads_kv) * D_HEAD;
+  const SelfAttentionModel model(params.num_heads_kv,
+                                 params.multi_query,
+                                 params.window,
+                                 make_values(qkv_rows * D_MODEL, 1),
+                                 make_values(D_MODEL * NUM_HEADS * D_HEAD, 2),
+                                 device,
+                                 dtype);
+  const layers::MultiHeadAttention attention(model, "attn", NUM_HEADS, /*self_attention=*/true,
+                                             /*pre_norm=*/true, /*is_decoder=*/true);
+
+  const StorageView prompt = make_input({BATCH, PROMPT, D_MODEL}, 3);
+  const StorageView lengths({BATCH}, std::vector<int32_t>{PROMPT, PROMPT - 2, PROMPT}, device);
+  const StorageView mask = layers::MultiHeadAttention::prepare_length_mask(
+    lengths, NUM_HEADS, PROMPT, /*mask_future=*/true, params.multi_query);
+
+  StorageView growing_keys(dtype, device), growing_values(dtype, device);
+  StorageView growing_output(dtype, device);
+  StorageView static_keys(dtype, device), static_values(dtype, device);
+  StorageView static_output(dtype, device);
+  layers::StaticCache static_cache;
+  static_cache.block_size = BLOCK;
+  attention(prompt, prompt, &mask, growing_output, &growing_keys, &growing_values);
+  attention(prompt, prompt, &mask, static_output, &static_keys, &static_values,
+            nullptr, nullptr, nullptr, true, nullptr, /*offset=*/0, static_cache);
+  expect_storage_eq(static_output.to_float32(), growing_output.to_float32(), error);
+  static_cache.ordered_length = PROMPT;
+
+  const dim_t time_dim = static_keys.rank() - 2;
+  dim_t batch_size = BATCH;
+  dim_t offset = PROMPT;
+  for (dim_t step = 0; step < STEPS; ++step) {
+    // One of the steps decodes a sequence after single steps.
+    const bool is_sequence = step == SEQUENCE_STEP;
+    const dim_t time = is_sequence ? 3 : 1;
+    StorageView step_mask(DataType::INT32, device);
+    if (is_sequence) {
+      const StorageView step_lengths({batch_size}, int32_t(time), device);
+      step_mask = layers::MultiHeadAttention::prepare_length_mask(
+        step_lengths, NUM_HEADS, time, /*mask_future=*/true, params.multi_query);
+      ops::Add()(step_mask, StorageView(int32_t(offset)), step_mask);
+    }
+    const StorageView* step_lengths = is_sequence ? &step_mask : nullptr;
+
+    const StorageView input = make_input({batch_size, time, D_MODEL}, 4 + step);
+    const void* buffer = static_keys.buffer();
+    const dim_t capacity = static_keys.dim(time_dim);
+    attention(input, input, step_lengths, growing_output, &growing_keys, &growing_values,
+              nullptr, nullptr, nullptr, true, nullptr, offset);
+    attention(input, input, step_lengths, static_output, &static_keys, &static_values,
+              nullptr, nullptr, nullptr, true, nullptr, offset, static_cache);
+    expect_storage_eq(static_output.to_float32(), growing_output.to_float32(), error);
+    offset += time;
+    if (is_sequence)
+      static_cache.ordered_length = offset;
+
+    const dim_t length = params.window > 0 ? std::min(offset, params.window) : offset;
+    EXPECT_EQ(growing_keys.dim(time_dim), length);
+    EXPECT_GE(static_keys.dim(time_dim), length);
+    EXPECT_LT(static_keys.dim(time_dim), length + BLOCK);
+    if (params.window > 0) {
+      EXPECT_LE(static_keys.dim(time_dim), params.window);
+    }
+    // The cache stays in place while it has room.
+    if (!is_sequence && capacity >= length && offset != 13) {
+      EXPECT_EQ(static_keys.buffer(), buffer);
+    }
+
+    // Reorder the batches like beam search, then drop one batch.
+    std::vector<int32_t> indices;
+    if (step == 1 || step == 11)
+      indices = {2, 0, 0};
+    else if (step == 16)
+      indices = {0, 2};
+    if (!indices.empty()) {
+      const StorageView ids({dim_t(indices.size())}, indices, device);
+      ops::Gather()(growing_keys, ids);
+      ops::Gather()(growing_values, ids);
+      ops::GatherPrefix(time_dim, length)(static_keys, ids);
+      ops::GatherPrefix(time_dim, length)(static_values, ids);
+      batch_size = indices.size();
+    }
+  }
+
+  // The cache must have all the positions before the decoded one.
+  const StorageView input = make_input({batch_size, 1, D_MODEL}, 40);
+  if (params.window == 0) {
+    EXPECT_THROW(attention(input, input, nullptr, static_output, &static_keys, &static_values,
+                           nullptr, nullptr, nullptr, true, nullptr, offset + BLOCK, static_cache),
+                 std::runtime_error);
+  }
+}
+
+static std::string static_cache_test_name(
+  const ::testing::TestParamInfo<StaticCacheParams>& info) {
+  const auto& params = info.param;
+  const std::string heads = (params.multi_query
+                             ? "MultiQuery"
+                             : params.num_heads_kv == 4 ? "MultiHead" : "GroupedQuery");
+  return (heads + (params.window > 0 ? "_Window" + std::to_string(params.window) : std::string())
+          + "_" + dtype_name(params.type.dtype));
+}
+
+static std::vector<StaticCacheParams> static_cache_test_params(const FloatType& type) {
+  return {
+    StaticCacheParams{4, false, 0, type},  // multi-head attention
+    StaticCacheParams{2, false, 0, type},  // grouped-query attention
+    StaticCacheParams{1, true, 0, type},   // multi-query attention, with merged time and heads
+    // Windows that are full during the single steps, and already after the prompt.
+    StaticCacheParams{4, false, 10, type},
+    StaticCacheParams{2, false, 10, type},
+    StaticCacheParams{1, true, 10, type},
+    StaticCacheParams{2, false, 4, type},
+    StaticCacheParams{2, false, 5, type},
+  };
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  CPU,
+  StaticCacheTest,
+  ::testing::ValuesIn(static_cache_test_params(FloatType{Device::CPU, DataType::FLOAT32, 1e-6})),
+  static_cache_test_name);
+#ifdef CT2_WITH_CUDA
+INSTANTIATE_TEST_SUITE_P(
+  CUDA_FLOAT32,
+  StaticCacheTest,
+  ::testing::ValuesIn(static_cache_test_params(FloatType{Device::CUDA, DataType::FLOAT32, 1e-5})),
+  static_cache_test_name);
+INSTANTIATE_TEST_SUITE_P(
+  CUDA_FLOAT16,
+  StaticCacheTest,
+  ::testing::ValuesIn(static_cache_test_params(FloatType{Device::CUDA, DataType::FLOAT16, 1e-3})),
+  static_cache_test_name);
+INSTANTIATE_TEST_SUITE_P(
+  CUDA_BFLOAT16,
+  StaticCacheTest,
+  ::testing::ValuesIn(static_cache_test_params(FloatType{Device::CUDA, DataType::BFLOAT16, 1e-2})),
+  static_cache_test_name);
+#endif

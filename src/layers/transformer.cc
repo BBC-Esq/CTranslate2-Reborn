@@ -240,7 +240,8 @@ namespace ctranslate2 {
                                              const Padder* memory_padder,
                                              bool return_normalized_attention,
                                              StorageView* position_bias,
-                                             dim_t offset) const {
+                                             dim_t offset,
+                                             const StaticCache& static_cache) const {
       PROFILE("TransformerDecoderLayer");
 
       const DataType dtype = input.dtype();
@@ -278,7 +279,8 @@ namespace ctranslate2 {
                              input_padder,
                              true,
                              position_bias,
-                             offset);
+                             offset,
+                             static_cache);
         }
         (*_post_attention_layer_norm)(context, output);
         ops::Add()(output, input, output);
@@ -352,7 +354,8 @@ namespace ctranslate2 {
                         input_padder,
                         true,
                         position_bias,
-                        offset);
+                        offset,
+                        static_cache);
 
         if (_post_attention_layer_norm)
           (*_post_attention_layer_norm)(input, hidden);
@@ -378,7 +381,8 @@ namespace ctranslate2 {
                       input_padder,
                       true,
                       position_bias,
-                      offset);
+                      offset,
+                      static_cache);
 
       StorageView context(dtype, device);
       if (_encoder_attention) {
@@ -670,6 +674,37 @@ namespace ctranslate2 {
       return !_with_encoder_attention || !starts_with(name, "memory");
     }
 
+    void TransformerDecoder::set_static_cache_block_size(dim_t block_size) {
+      if (block_size < 0)
+        throw std::invalid_argument("The block size of the static cache must be positive, or 0 to "
+                                    "disable the static cache");
+
+      // Flash Attention preallocates its own cache, and the fused attention of the Metal backend
+      // reads every cached position.
+      if (_use_flash_attention || _device == Device::MPS)
+        block_size = 0;
+
+      _static_cache.block_size = block_size;
+      _static_cache.ordered_length = 0;
+      _static_cache_length = 0;
+    }
+
+    void TransformerDecoder::gather_state(const std::string& name,
+                                          StorageView& value,
+                                          const StorageView& indices) const {
+      // Only the first positions of a static cache were written, so only they are gathered.
+      // The time dimension of the cache is the one before the depth, whatever its layout.
+      if (_static_cache.block_size > 0
+          && _static_cache_length > 0
+          && value.rank() >= 3
+          && value.dim(-2) > _static_cache_length
+          && starts_with(name, "self_")
+          && _layers[std::stoul(name.substr(name.rfind('_') + 1))]->get_self_attention())
+        ops::GatherPrefix(value.rank() - 2, _static_cache_length)(value, indices);
+      else
+        Decoder::gather_state(name, value, indices);
+    }
+
     void TransformerDecoder::set_alignment_heads(const dim_t layer,
                                                  const dim_t num_heads_to_average) {
       std::vector<dim_t> range(num_heads_to_average);
@@ -889,6 +924,11 @@ namespace ctranslate2 {
           input_lengths_mask = std::make_unique<StorageView>(std::move(lengths_mask));
         }
 
+        // The cache is in order up to ordered_length. An earlier offset means that another state,
+        // which no single step has changed yet, is decoded.
+        if (_static_cache.ordered_length == 0 || offset < _static_cache.ordered_length)
+          _static_cache.ordered_length = offset;
+
         for (size_t l = 0; l < _layers.size(); ++l) {
           StorageView* cached_self_attn_keys = nullptr;
           StorageView* cached_self_attn_values = nullptr;
@@ -924,7 +964,8 @@ namespace ctranslate2 {
                         memory_padder.get(),
                         return_normalized_attention(),
                         position_bias_ptr,
-                        offset);
+                        offset,
+                        _static_cache);
           layer_in_chunk = std::move(layer_out);
 
           if (layer_attention) {
@@ -933,10 +974,17 @@ namespace ctranslate2 {
           }
         }
         start += chunk_time;
+
+        // Sequences leave the cache in order.
+        if (lengths || chunked)
+          _static_cache.ordered_length = offset + chunk_time;
       }
 
       if (chunked)
         layer_in = std::move(chunks.back());
+
+      // The next update of the state gathers the positions written so far.
+      _static_cache_length = std::max(step, dim_t(0)) + max_time;
 
       if (step == 0) {
         // The memory is no longer needed as its projections were cached in the first step.

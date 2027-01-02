@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include "ctranslate2/layers/common.h"
 #include "ctranslate2/padder.h"
 
@@ -11,6 +12,21 @@ namespace ctranslate2 {
 
     class RotaryEmbeddings;
     class Alibi;
+
+    // Settings of a self-attention cache with spare positions. New keys and values are written in
+    // place instead of copying the whole cache at each step.
+    struct StaticCache {
+      // The cache grows by this many positions when it is full. 0 disables the static cache.
+      dim_t block_size = 0;
+      // The cache of a sliding window becomes a ring once the window is full. Its positions were
+      // last in order when this many positions were decoded.
+      dim_t ordered_length = 0;
+
+      // Returns the index of a position in the ring of a sliding window.
+      dim_t ring_index(dim_t position, dim_t window) const {
+        return (position - std::max(ordered_length - window, dim_t(0))) % window;
+      }
+    };
 
     class AttentionLayer : public Layer
     {
@@ -26,6 +42,8 @@ namespace ctranslate2 {
       virtual ~AttentionLayer() {};
       DataType output_type() const override;
       dim_t output_size() const override;
+
+      // static_cache enables the self-attention cache that is written in place, see StaticCache.
       virtual void operator()(const StorageView& queries,
                       const StorageView& values,
                       const StorageView* values_lengths,
@@ -37,7 +55,8 @@ namespace ctranslate2 {
                       const Padder* values_padder = nullptr,
                       bool return_normalized_attention = true,
                       StorageView* position_bias = nullptr,
-                      dim_t offset = 0) const = 0;
+                      dim_t offset = 0,
+                      const StaticCache& static_cache = StaticCache()) const = 0;
 
       virtual bool has_positional_embeddings() const = 0;
 
@@ -105,6 +124,8 @@ namespace ctranslate2 {
 
       // Some models rotate sequences longer than their original maximum length differently. When a
       // sequence grows from offset to length positions, updates its cached keys if needed.
+      // Whether decoding the positions from offset to length changes the cached keys.
+      bool updates_cached_keys(const dim_t offset, const dim_t length) const;
       void update_cached_keys(StorageView& keys, const dim_t offset, const dim_t length) const;
 
       StorageView& get_cos_half() {

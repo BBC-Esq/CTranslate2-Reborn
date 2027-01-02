@@ -31,7 +31,8 @@ namespace ctranslate2 {
                                float attn_logit_softcapping = 0,
                                dim_t bidirectional_window = 0,
                                bool allow_tiled_attention = false,
-                               dim_t sliding_window = 0);
+                               dim_t sliding_window = 0,
+                               dim_t num_keys = 0);
 
   }
 }

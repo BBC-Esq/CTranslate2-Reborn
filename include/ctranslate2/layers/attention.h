@@ -42,7 +42,8 @@ namespace ctranslate2 {
                       const Padder* values_padder = nullptr,
                       bool return_normalized_attention = true,
                       StorageView* position_bias = nullptr,
-                      dim_t offset = 0) const override;
+                      dim_t offset = 0,
+                      const StaticCache& static_cache = StaticCache()) const override;
 
       virtual bool has_positional_embeddings() const override {
             return _relative_position_keys || _relative_attention_bias || _rotary_embeddings || _alibi;
@@ -54,6 +55,15 @@ namespace ctranslate2 {
 
       // The window of a decoder self-attention layer whose absolute window is applied with a
       // cache trimmed to the window instead of a mask over every key, or 0 for other layers.
+      // Whether the attention scores depend on the order of the keys.
+      bool has_positional_scores() const {
+        return (_relative_position_keys
+                || _relative_asymmetric_position_keys
+                || _relative_position_values
+                || _relative_attention_bias
+                || _alibi);
+      }
+
       static dim_t trimmed_cache_window(const models::Model& model,
                                         const std::string& scope,
                                         bool self_attention,

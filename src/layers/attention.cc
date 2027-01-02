@@ -1,5 +1,6 @@
 #include "ctranslate2/layers/attention.h"
 #include "layers/attention_utils.h"
+#include "ctranslate2/ops/slice_scatter.h"
 #include "ctranslate2/ops/split.h"
 #include "ctranslate2/ops/fused_attention.h"
 #include "ctranslate2/ops/rms_norm.h"
@@ -221,11 +222,17 @@ namespace ctranslate2 {
                                float attn_logit_softcapping,
                                dim_t bidirectional_window,
                                bool allow_tiled_attention,
-                               dim_t sliding_window) {
+                               dim_t sliding_window,
+                               dim_t num_keys) {
       PROFILE("dot_product_attention");
 
-      // The fused kernel has no sliding window: rows that a window restricts take the generic path.
-      const bool windowed = sliding_window > 0 && values_lengths && keys.dim(-2) > sliding_window;
+      // With a static cache, the keys and values are preallocated for more positions than were
+      // written, and the queries attend to the first num_keys positions only.
+      const dim_t key_length = num_keys > 0 ? num_keys : keys.dim(-2);
+
+      // The fused kernel has no sliding window and reads every key: rows that a window restricts and
+      // static caches take the generic path.
+      const bool windowed = sliding_window > 0 && values_lengths && key_length > sliding_window;
 
       if (!window && !attn_logit_softcapping && !bidirectional_window
           && !relative_position_keys
@@ -235,6 +242,7 @@ namespace ctranslate2 {
           && !alibi
           && !attention
           && !windowed
+          && num_keys == 0
           && ops::FusedAttention(allow_tiled_attention)(queries,
                                    keys,
                                    values,
@@ -272,7 +280,8 @@ namespace ctranslate2 {
                               alibi,
                               position_bias,
                               false, window, offset, attn_logit_softcapping,
-                              bidirectional_window, allow_tiled_attention, sliding_window);
+                              bidirectional_window, allow_tiled_attention, sliding_window,
+                              num_keys);
         transpose_op(standard_output, output);
         return;
       }
@@ -280,7 +289,6 @@ namespace ctranslate2 {
       std::unique_ptr<const StorageView> relative_positions;
       if (relative_position_keys || relative_position_values || relative_asymmetric_position_keys) {
         const dim_t query_length = queries.dim(2);
-        const dim_t key_length = keys.dim(2);
         if (relative_asymmetric_position_keys)
           relative_positions = std::make_unique<StorageView>(
             make_asymmetric_relative_positions(query_length,
@@ -325,9 +333,10 @@ namespace ctranslate2 {
         }
         keys_matmul(grouped_heads ? grouped_queries : score_queries,
                     as_dtype(keys, scores.dtype(), converted_keys),
-                    scores);
+                    scores,
+                    key_length);
         if (grouped_heads)
-          scores.reshape({queries.dim(0), queries.dim(1), queries.dim(2), keys.dim(2)});
+          scores.reshape({queries.dim(0), queries.dim(1), queries.dim(2), key_length});
         if (relative_position_keys)
           add_relative_representations(score_queries,
                                        *relative_positions,
@@ -356,7 +365,6 @@ namespace ctranslate2 {
 
         if (position_bias->empty()) {
           const dim_t query_length = queries.dim(2);
-          const dim_t key_length = keys.dim(2);
           *position_bias = compute_relative_bias(*relative_attention_bias,
                                                  query_length,
                                                  key_length,
@@ -423,11 +431,11 @@ namespace ctranslate2 {
       const ops::MatMul values_matmul;
       if (grouped_heads) {
         attn.reshape({queries.dim(0), keys.dim(1), -1, attn.dim(-1)});
-        values_matmul(attn, values, output);
+        values_matmul(attn, values, output, key_length);
         attn.reshape({queries.dim(0), queries.dim(1), queries.dim(2), attn.dim(-1)});
         output.reshape({queries.dim(0), queries.dim(1), queries.dim(2), values.dim(3)});
       } else {
-        values_matmul(attn, values, output);
+        values_matmul(attn, values, output, key_length);
       }
       if (relative_position_values)
         add_relative_representations(attn,
@@ -459,6 +467,50 @@ namespace ctranslate2 {
       return model.device() == Device::MPS
         && dtype == DataType::FLOAT16
         && model.config.is_object() && model.config.value("model_type", "") == "omnivoice";
+    }
+
+    // Writes the keys or values of new positions in place at an index of the cache, which first
+    // grows when it has fewer than num_positions positions.
+    static void write_to_static_cache(const StorageView& new_values,
+                                      StorageView& cache,
+                                      const dim_t time_dim,
+                                      const dim_t index,
+                                      const dim_t num_positions,
+                                      const dim_t capacity) {
+      if (cache.dim(time_dim) < std::min(index, num_positions))
+        throw std::runtime_error("The cache has " + std::to_string(cache.dim(time_dim))
+                                 + " positions, but position " + std::to_string(index)
+                                 + " is decoded");
+
+      if (cache.dim(time_dim) < num_positions) {
+        Shape shape(cache.shape());
+        shape[time_dim] = capacity;
+        StorageView larger_cache(std::move(shape), cache.dtype(), cache.device());
+        ops::SliceScatter(time_dim, 0)(cache, larger_cache);
+        cache = std::move(larger_cache);
+      }
+
+      ops::SliceScatter(time_dim, index)(new_values, cache);
+    }
+
+    // Moves the positions from index on before the others.
+    static void roll_positions(StorageView& cache, const dim_t time_dim, const dim_t index) {
+      const dim_t size = cache.dim(time_dim);
+      if (index == 0 || index == size)
+        return;
+      StorageView first(cache.dtype(), cache.device());
+      StorageView last(cache.dtype(), cache.device());
+      ops::Slide(time_dim, 0, index)(cache, first);
+      ops::Slide(time_dim, index, size - index)(cache, last);
+      ops::Concat(time_dim)({&last, &first}, cache);
+    }
+
+    static void keep_first_positions(StorageView& cache, const dim_t time_dim, const dim_t length) {
+      if (cache.dim(time_dim) <= length)
+        return;
+      StorageView first(cache.dtype(), cache.device());
+      ops::Slide(time_dim, 0, length)(cache, first);
+      cache = std::move(first);
     }
 
     MultiHeadAttention::MultiHeadAttention(const models::Model& model,
@@ -696,7 +748,8 @@ namespace ctranslate2 {
                                         const Padder* values_padder,
                                         bool return_normalized_attention,
                                         StorageView* position_bias,
-                                        dim_t offset) const {
+                                        dim_t offset,
+                                        const StaticCache& static_cache) const {
       PROFILE("MultiHeadAttention");
       const Device device = queries.device();
       const DataType dtype = queries.dtype();
@@ -723,6 +776,19 @@ namespace ctranslate2 {
       const bool sliding_window = (_sliding_window > 0 && _self_attention && _is_decoder
                                    && !_absolute_window);
       dim_t num_cached_keys = 0;
+
+      // With a static cache, the queries attend to the first num_static_keys positions of the
+      // cached keys and values (0 when they attend to all of them). A cache is always filled in
+      // order first, and a sliding window only becomes a ring in single steps, where the order of
+      // the keys does not matter.
+      const bool use_static_cache = (static_cache.block_size > 0
+                                     && cached_keys
+                                     && !cached_keys->empty()
+                                     && _self_attention
+                                     && !_absolute_window
+                                     && !(sliding_window && has_positional_scores()));
+      const bool write_in_place = use_static_cache && !(sliding_window && values_lengths);
+      dim_t num_static_keys = 0;
       const auto trim_cache = [&]() {
         const dim_t time = cached_keys->dim(_cache_time_dim);
         if (time <= _sliding_window)
@@ -849,7 +915,48 @@ namespace ctranslate2 {
           }
         }
 
-        if (cached_keys != nullptr) {
+        if (use_static_cache) {
+          const dim_t window = sliding_window ? _sliding_window : 0;
+          const bool is_ring = window > 0 && offset > window;
+          const dim_t oldest = is_ring ? static_cache.ring_index(offset, window) : 0;
+          const dim_t new_length = offset + keys_proj.dim(_cache_time_dim);
+          const bool update_keys = (_rotary_embeddings
+                                    && _rotary_embeddings->updates_cached_keys(offset, new_length));
+
+          // Only the sequences of a sliding window and the update of the rotary embeddings need the
+          // positions in order, without the spare ones.
+          if (!write_in_place || update_keys) {
+            for (StorageView* cache : {cached_keys, cached_values}) {
+              if (is_ring)
+                roll_positions(*cache, _cache_time_dim, oldest);
+              else
+                keep_first_positions(*cache, _cache_time_dim, offset);
+            }
+          }
+
+          if (write_in_place) {
+            if (update_keys) {
+              _rotary_embeddings->update_cached_keys(*cached_keys, offset, new_length);
+              if (is_ring) {
+                for (StorageView* cache : {cached_keys, cached_values})
+                  roll_positions(*cache, _cache_time_dim, window - oldest);
+              }
+            }
+
+            num_static_keys = window > 0 ? std::min(new_length, window) : new_length;
+            dim_t capacity = (ceil_divide(num_static_keys, static_cache.block_size)
+                              * static_cache.block_size);
+            if (window > 0)
+              capacity = std::min(capacity, window);
+            const dim_t index = window > 0 ? static_cache.ring_index(offset, window) : offset;
+            write_to_static_cache(keys_proj, *cached_keys, _cache_time_dim, index,
+                                  num_static_keys, capacity);
+            write_to_static_cache(values_proj, *cached_values, _cache_time_dim, index,
+                                  num_static_keys, capacity);
+          }
+        }
+
+        if (cached_keys != nullptr && !write_in_place) {
           if (cached_keys->empty()) {
             *cached_keys = std::move(keys_proj);
             *cached_values = std::move(values_proj);
@@ -912,7 +1019,8 @@ namespace ctranslate2 {
                             _absolute_window ? _sliding_window : 0,
                             offset, _attn_logit_softcapping,
                             _bidirectional_window, _prefer_tiled_attention,
-                            sliding_window ? _sliding_window : 0);
+                            sliding_window ? _sliding_window : 0,
+                            num_static_keys);
 
       // Several queries were masked to their windows: keep the keys of the last window.
       if (sliding_window && values_lengths && cached_keys)

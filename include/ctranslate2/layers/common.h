@@ -158,6 +158,14 @@ namespace ctranslate2 {
                                         StorageView& output) const;
       void select_weights(const StorageView* index, const StorageView* extra_bias = nullptr);
     private:
+      void forward_awq(const StorageView& input,
+                       const StorageView& weight,
+                       const StorageView& qscale,
+                       StorageView& output,
+                       const ops::ActivationType* activation_type,
+                       const StorageView* bias,
+                       const StorageView* residual) const;
+
       bool _packed_weight;
       const StorageView& _weight;
       const StorageView* _bias;

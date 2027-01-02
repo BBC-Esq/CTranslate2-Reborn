@@ -2702,3 +2702,26 @@ def test_awq_rejects_unknown_tensor_names(tmp_path):
     save_file(tensors, tmp_path / "model.safetensors", metadata={"format": "pt"})
     with pytest.raises(ValueError, match="do not match the layers"):
         _load_awq_spec(tmp_path)
+
+
+@pytest.mark.skipif(
+    not ctranslate2.get_cuda_device_count(), reason="The AWQ kernels require CUDA"
+)
+@pytest.mark.parametrize(
+    "architecture,compute_type", [("Gemma2", "bfloat16"), ("Qwen3", "float16")]
+)
+def test_awq_compute_type(tmp_path, architecture, compute_type):
+    """The activations of Gemma models overflow FP16."""
+    pytest.importorskip("transformers")
+    if compute_type not in ctranslate2.get_supported_compute_types("cuda"):
+        pytest.skip("Requires %s" % compute_type)
+    _save_awq_model(
+        tmp_path, "gemm", architecture + "Config", architecture + "ForCausalLM"
+    )
+    spec = _load_awq_spec(tmp_path)
+    (tmp_path / "ct2").mkdir()
+    spec.save(str(tmp_path / "ct2"))
+    generator = ctranslate2.Generator(str(tmp_path / "ct2"), device="cuda")
+    assert generator.compute_type == compute_type
+    result = generator.generate_batch([["5", "6"]], max_length=4, sampling_topk=1)
+    assert len(result[0].sequences_ids[0]) > 0

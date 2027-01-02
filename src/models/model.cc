@@ -831,7 +831,22 @@ namespace ctranslate2 {
           break;
         case QUANTIZATION_TYPE::AWQ_GEMM:
         case QUANTIZATION_TYPE::AWQ_GEMV:
-          model->set_compute_type(ComputeType::FLOAT16, device, device_index, false);
+          // The AWQ kernels run in FP16. The activations of Gemma models, which scale their
+          // embeddings, overflow it: only the AWQ layers of these models run in FP16.
+          if (model->get_flag_with_default("decoder/scale_embeddings", false)) {
+            const bool use_bfloat16 = mayiuse_bfloat16(device, device_index);
+            const DataType float_dtype = use_bfloat16 ? DataType::BFLOAT16 : DataType::FLOAT32;
+            model->set_compute_type(use_bfloat16 ? ComputeType::BFLOAT16 : ComputeType::FLOAT32,
+                                    device, device_index, false);
+            for (const auto& pair : model->_variable_index) {
+              // The AWQ scales stay in FP16.
+              StorageView& variable = *pair.second;
+              if (model->is_convertible(variable, pair.first) && is_float_type(variable.dtype()))
+                variable = variable.to(float_dtype);
+            }
+          } else {
+            model->set_compute_type(ComputeType::FLOAT16, device, device_index, false);
+          }
           break;
         default:
           throw std::invalid_argument("Quantization type is not supported");

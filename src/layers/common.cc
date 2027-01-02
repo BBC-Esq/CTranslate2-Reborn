@@ -368,6 +368,45 @@ namespace ctranslate2 {
       }
     }
 
+    void Dense::forward_awq(const StorageView& input,
+                            const StorageView& weight,
+                            const StorageView& qscale,
+                            StorageView& output,
+                            const ops::ActivationType* activation_type,
+                            const StorageView* bias,
+                            const StorageView* residual) const {
+      switch (_quant_method) {
+        case models::QUANTIZATION_TYPE::AWQ_GEMM:
+          if (input.dim(0) * input.dim(1) >= 1024) {
+            StorageView weight_dequant(input.dtype(), input.device());
+            ops::DequantizeAwq dequantize_awq_op;
+            dequantize_awq_op(weight, qscale, *_qzero, weight_dequant);
+            ops::Gemm gemm_op(/*alpha=*/1,
+                              /*beta=*/0,
+                              /*trans_a=*/false,
+                              /*trans_b=*/false,
+                              /*a_is_packed=*/false,
+                              /*b_is_packed=*/false,
+                              activation_type);
+            gemm_op(input, weight_dequant, output, nullptr, bias, residual);
+          } else {
+            ops::GemmAwq gemm_awq_op(/*alpha=*/1, /*beta=*/0, /*trans_a=*/false, /*trans_b=*/false,
+              /*a_is_packed=*/false, /*b_is_packed=*/false, activation_type);
+            gemm_awq_op(input, weight, qscale, *_qzero, output, bias, residual);
+          }
+          break;
+        case models::QUANTIZATION_TYPE::AWQ_GEMV:
+        {
+          ops::GemvAwq gemv_awq_op(_quant_group_size, activation_type);
+          gemv_awq_op(input, weight, qscale, *_qzero, output, bias, residual);
+          break;
+        }
+        default:
+          throw std::invalid_argument("Dense forward: invalid quantized type,"
+                                      "support only ct2 and awq quantization");
+      }
+    }
+
     void Dense::operator()(const StorageView& input, StorageView& output, const StorageView* residual) const {
       PROFILE("Dense");
       const StorageView* qscale = _partial_qscale.empty() ? _qscale : &_partial_qscale;
@@ -438,35 +477,15 @@ namespace ctranslate2 {
         if (residual)
           ops::Add()(*residual, output, output);
       } else if (_qzero && _qscale) {
-        switch (_quant_method) {
-          case models::QUANTIZATION_TYPE::AWQ_GEMM:
-            if (input.dim(0) * input.dim(1) >= 1024) {
-              StorageView weight_dequant(input.dtype(), input.device());
-              ops::DequantizeAwq dequantize_awq_op;
-              dequantize_awq_op(*weight, *qscale, *_qzero, weight_dequant);
-              ops::Gemm gemm_op(/*alpha=*/1,
-                                /*beta=*/0,
-                                /*trans_a=*/false,
-                                /*trans_b=*/false,
-                                /*a_is_packed=*/false,
-                                /*b_is_packed=*/false,
-                                _activation_type);
-              gemm_op(input, weight_dequant, output, nullptr, bias, residual);
-            } else {
-              ops::GemmAwq gemm_awq_op(/*alpha=*/1, /*beta=*/0, /*trans_a=*/false, /*trans_b=*/false,
-                /*a_is_packed=*/false, /*b_is_packed=*/false, _activation_type);
-              gemm_awq_op(input, *weight, *qscale, *_qzero, output, bias, residual);
-            }
-            break;
-          case models::QUANTIZATION_TYPE::AWQ_GEMV:
-          {
-            ops::GemvAwq gemv_awq_op(_quant_group_size, _activation_type);
-            gemv_awq_op(input, *weight, *qscale, *_qzero, output, bias, residual);
-            break;
-          }
-          default:
-            throw std::invalid_argument("Dense forward: invalid quantized type,"
-                                        "support only ct2 and awq quantization");
+        if (input.dtype() == DataType::FLOAT16) {
+          forward_awq(input, *weight, *qscale, output, _activation_type, bias, residual);
+        } else {
+          // The AWQ kernels only run in FP16.
+          StorageView half_output(DataType::FLOAT16, input.device());
+          forward_awq(input.to(DataType::FLOAT16), *weight, *qscale, half_output,
+                      nullptr, nullptr, nullptr);
+          output = half_output.to(input.dtype());
+          ops::apply_bias_and_activation(output, bias, _activation_type, residual);
         }
       } else {
         _gemm_op(input, *weight, output, nullptr, bias, residual);

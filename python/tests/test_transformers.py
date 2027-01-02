@@ -2,6 +2,7 @@ import inspect
 import json
 import os
 import shutil
+import sys
 
 from unittest import mock
 
@@ -2527,3 +2528,28 @@ def test_phi3_awq_splits_gate_up_proj_on_the_output_axis(version):
         expected_shape = (128, 8)
     assert ffn.linear_0.weight.shape == expected_shape
     assert ffn.linear_0_noact.weight.shape == expected_shape
+
+
+@pytest.mark.parametrize(
+    "version,quant_method,expected",
+    [("5.0.0", "awq", True), ("5.0.0", "gptq", False), ("4.57.3", "awq", False)],
+)
+def test_awq_backend_imported_before_model(
+    tmp_path, monkeypatch, version, quant_method, expected
+):
+    transformers = pytest.importorskip("transformers")
+    from ctranslate2.converters.transformers import _import_awq_backend
+
+    # Like GPTQModel, this module cannot be imported on the meta device.
+    (tmp_path / "gptqmodel.py").write_text("import torch\ntorch.tensor([1]).item()\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(transformers, "__version__", version)
+    monkeypatch.delitem(sys.modules, "gptqmodel", raising=False)
+
+    config = transformers.Qwen3Config()
+    config.quantization_config = {"quant_method": quant_method}
+    try:
+        _import_awq_backend(config)
+        assert ("gptqmodel" in sys.modules) == expected
+    finally:
+        sys.modules.pop("gptqmodel", None)

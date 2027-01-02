@@ -1,6 +1,7 @@
 import abc
 import argparse
 import gc
+import importlib.util
 import itertools
 import json
 import math
@@ -63,6 +64,22 @@ def _get_awq_quantization_type(quantization_config):
     if variant is None:
         variant = quantization_config.version
     return _SUPPORTED_QUANTIZATION.get(variant)
+
+
+def _import_awq_backend(config):
+    # Transformers 5.x first imports GPTQModel while it builds the model on the meta
+    # device, where that import fails. Importing it beforehand avoids the error.
+    quantization_config = getattr(config, "quantization_config", None)
+    if isinstance(quantization_config, dict):
+        quant_method = quantization_config.get("quant_method")
+    else:
+        quant_method = getattr(quantization_config, "quant_method", None)
+    if (
+        quant_method == "awq"
+        and int(transformers.__version__.split(".")[0]) >= 5
+        and importlib.util.find_spec("gptqmodel") is not None
+    ):
+        importlib.import_module("gptqmodel")
 
 
 _MODEL_LOADERS = {}
@@ -241,6 +258,8 @@ class TransformersConverter(Converter):
                 kwargs["low_cpu_mem_usage"] = self._low_cpu_mem_usage
             if self._trust_remote_code:
                 kwargs["trust_remote_code"] = self._trust_remote_code
+
+            _import_awq_backend(config)
 
             model = self.load_model(
                 model_class, self._model_name_or_path, **kwargs, **extra_kwargs

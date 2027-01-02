@@ -2716,6 +2716,53 @@ def test_awq_phi3(tmp_path, version, group_size):
     )
 
 
+@pytest.mark.parametrize("version,group_size", [("gemm", 32), ("gemv", 64)])
+@pytest.mark.parametrize("architecture", ["Qwen3", "Gemma2", "Phi3"])
+def test_awq_gptqmodel_names(tmp_path, architecture, version, group_size):
+    """GPTQModel 7 saves its own layer names, and splits Phi-3's gate_up_proj."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from safetensors.torch import save_file
+
+    kwargs = {"pad_token_id": 0} if architecture == "Phi3" else {}
+    original, short = tmp_path / "original", tmp_path / "short"
+    original.mkdir()
+    short.mkdir()
+    tensors = _save_awq_model(
+        original,
+        version,
+        architecture + "Config",
+        architecture + "ForCausalLM",
+        group_size,
+        **kwargs,
+    )
+    expected = _load_awq_spec(original).variables()
+
+    renamed = {}
+    for name, value in tensors.items():
+        if ".gate_up_proj." in name:
+            parts = value.chunk(2, dim=1 if version == "gemm" else 0)
+            for key, part in zip(("gate", "up"), parts):
+                renamed[name.replace("gate_up_proj", key)] = part.contiguous()
+            continue
+        for old, new in (
+            ("embed_tokens", "token_embedding"),
+            ("qkv_proj", "fused_qkv"),
+            ("o_proj", "out"),
+            ("_proj", ""),
+        ):
+            name = name.replace(old, new)
+        renamed[name] = value
+    assert "model.layers.0.mlp.gate.qweight" in renamed
+    save_file(renamed, short / "model.safetensors", metadata={"format": "pt"})
+    (short / "config.json").write_text((original / "config.json").read_text())
+
+    variables = _load_awq_spec(short).variables()
+    assert variables.keys() == expected.keys()
+    for name, value in expected.items():
+        np.testing.assert_array_equal(variables[name].numpy(), value.numpy(), name)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("quantization", ["float16", "bfloat16", "int8_bfloat16"])
 def test_phi3_scaling_factors_keep_their_precision(tmp_path, device, quantization):

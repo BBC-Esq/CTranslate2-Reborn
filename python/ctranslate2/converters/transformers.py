@@ -95,6 +95,32 @@ def _get_awq_config(config):
     )
 
 
+# GPTQModel 7 saves the quantized models with its own layer names.
+_GPTQMODEL_NAMES = {
+    r"\.token_embedding\.": ".embed_tokens.",
+    r"\.self_attn\.q\.": ".self_attn.q_proj.",
+    r"\.self_attn\.k\.": ".self_attn.k_proj.",
+    r"\.self_attn\.v\.": ".self_attn.v_proj.",
+    r"\.self_attn\.out\.": ".self_attn.o_proj.",
+    r"\.self_attn\.fused_qkv\.": ".self_attn.qkv_proj.",
+    r"\.linear_attn\.out\.": ".linear_attn.out_proj.",
+    r"\.mlp\.gate\.": ".mlp.gate_proj.",
+    r"\.mlp\.up\.": ".mlp.up_proj.",
+    r"\.mlp\.down\.": ".mlp.down_proj.",
+    r"\.mlp\.fused_gate_up\.": ".mlp.gate_up_proj.",
+}
+
+
+def _has_gptqmodel_names(tensor_names):
+    return any(".token_embedding." in name for name in tensor_names)
+
+
+def _restore_name(name):
+    for pattern, replacement in _GPTQMODEL_NAMES.items():
+        name = re.sub(pattern, replacement, name)
+    return name
+
+
 def _normalize_module_name(name):
     # Transformers versions and checkpoints nest the text model differently.
     return ".".join(
@@ -116,6 +142,9 @@ def _get_awq_model_class(model_class, config, awq_config, tensor_names):
     # Some checkpoints have layers that Transformers ignores, such as the MTP layers of
     # Qwen3.5.
     ignored = getattr(model_class, "_keys_to_ignore_on_load_unexpected", None) or ()
+    renamed = _has_gptqmodel_names(tensor_names)
+    if renamed:
+        tensor_names = [_restore_name(name) for name in tensor_names]
     quantized = {
         _normalize_module_name(name[: -len(".qweight")])
         for name in tensor_names
@@ -162,7 +191,23 @@ def _get_awq_model_class(model_class, config, awq_config, tensor_names):
             missing = set(quantized)
             for name, module in list(self.named_modules()):
                 key = _normalize_module_name(name)
-                if key in quantized and isinstance(module, torch.nn.Linear):
+                if name.endswith(".gate_up_proj") and key not in quantized:
+                    # GPTQModel splits this layer of Phi-3.
+                    parent = self.get_submodule(name.rpartition(".")[0])
+                    half = torch.nn.Linear(
+                        module.in_features,
+                        module.out_features // 2,
+                        bias=False,
+                        device="meta",
+                    )
+                    for part in ("gate_proj", "up_proj"):
+                        part_key = key[: -len("gate_up_proj")] + part
+                        if part_key in quantized:
+                            parent.add_module(part, AwqLinear(half))
+                            missing.discard(part_key)
+                    if hasattr(parent, "up_proj"):
+                        del parent.gate_up_proj
+                elif key in quantized and isinstance(module, torch.nn.Linear):
                     self.set_submodule(name, AwqLinear(module))
                     missing.discard(key)
             if missing or not quantized:
@@ -173,6 +218,14 @@ def _get_awq_model_class(model_class, config, awq_config, tensor_names):
                         ": " + ", ".join(sorted(missing)[:4]) if missing else "",
                     )
                 )
+
+        if renamed and hasattr(model_class, "_fix_state_dict_key_on_load"):
+            # Transformers 4. Version 5 gets the names with the key_mapping argument.
+            @staticmethod
+            def _fix_state_dict_key_on_load(key):
+                new_key, changed = model_class._fix_state_dict_key_on_load(key)
+                restored = _restore_name(new_key)
+                return restored, changed or restored != new_key
 
     AwqModel.__name__ = model_class.__name__
     return AwqModel
@@ -357,9 +410,14 @@ class TransformersConverter(Converter):
 
             awq_config = _get_awq_config(config)
             if awq_config is not None:
+                tensor_names = self._get_tensor_names()
                 model_class = _get_awq_model_class(
-                    model_class, config, awq_config, self._get_tensor_names()
+                    model_class, config, awq_config, tensor_names
                 )
+                if _has_gptqmodel_names(tensor_names) and not hasattr(
+                    model_class, "_fix_state_dict_key_on_load"
+                ):
+                    kwargs["key_mapping"] = _GPTQMODEL_NAMES
                 # The AWQ kernels run in FP16.
                 kwargs["dtype"] = torch.float16
                 del config.quantization_config
@@ -4211,7 +4269,16 @@ class Phi3Loader(ModelLoader):
                 self.set_rotary_embeddings(layer_spec.self_attention, *factors)
 
             # Handle gate_up_proj differently for AWQ vs regular models
-            if quant_type == common_spec.Quantization.CT2:
+            if not hasattr(layer.mlp, "gate_up_proj"):
+                self.set_linear(
+                    layer_spec.ffn.linear_0, layer.mlp.gate_proj, quant_type=quant_type
+                )
+                self.set_linear(
+                    layer_spec.ffn.linear_0_noact,
+                    layer.mlp.up_proj,
+                    quant_type=quant_type,
+                )
+            elif quant_type == common_spec.Quantization.CT2:
                 gate_proj, up_proj = layer.mlp.gate_up_proj.weight.chunk(2, dim=0)
                 layer_spec.ffn.linear_0.weight = gate_proj
                 layer_spec.ffn.linear_0_noact.weight = up_proj

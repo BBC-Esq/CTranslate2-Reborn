@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import test_utils
+
 from test_gemma_conversion import _make_gemma_case
 
 import ctranslate2

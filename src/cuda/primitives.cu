@@ -12,6 +12,8 @@
 #define CUBLAS_OP_T HIPBLAS_OP_T
 #define CUBLAS_OP_N HIPBLAS_OP_N
 #define cublasComputeType_t hipblasComputeType_t
+#define cublasStatus_t hipblasStatus_t
+#define CUBLAS_STATUS_NOT_SUPPORTED HIPBLAS_STATUS_NOT_SUPPORTED
 #define CUBLAS_COMPUTE_16F HIPBLAS_COMPUTE_16F
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_COMPUTE_32I HIPBLAS_COMPUTE_32I
@@ -663,18 +665,30 @@ namespace ctranslate2 {
     int32_t alpha_i = alpha;
     int32_t beta_i = beta;
 
-    // cuBLAS assumes column-major storage, so swap a and b accordingly.
-    CUBLAS_CHECK(cublasGemmEx(cuda::get_cublas_handle(),
-                              transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N,
-                              transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N,
-                              n, m, k,
-                              &alpha_i,
-                              b, CUDA_R_8I, ldb,
-                              a, CUDA_R_8I, lda,
-                              &beta_i,
-                              c, CUDA_R_32I, ldc,
-                              CUBLAS_COMPUTE_32I,
-                              CUBLAS_GEMM_DEFAULT));
+    const auto run = [&](dim_t offset, dim_t rows) {
+      // cuBLAS assumes column-major storage, so swap a and b accordingly.
+      return cublasGemmEx(cuda::get_cublas_handle(),
+                          transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N,
+                          transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N,
+                          n, rows, k,
+                          &alpha_i,
+                          b, CUDA_R_8I, ldb,
+                          a + offset * (transpose_a ? 1 : lda), CUDA_R_8I, lda,
+                          &beta_i,
+                          c + offset * ldc, CUDA_R_32I, ldc,
+                          CUBLAS_COMPUTE_32I,
+                          CUBLAS_GEMM_DEFAULT);
+    };
+
+    // cuBLAS 13.4 rejects products with an inner dimension below 128 and more than 16 rows.
+    constexpr dim_t max_rows = 16;
+    const cublasStatus_t status = run(0, m);
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED && m > max_rows) {
+      for (dim_t i = 0; i < m; i += max_rows)
+        CUBLAS_CHECK(run(i, std::min(max_rows, m - i)));
+    } else {
+      CUBLAS_CHECK(status);
+    }
   }
 
   template<>

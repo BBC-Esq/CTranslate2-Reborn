@@ -687,6 +687,8 @@ namespace ctranslate2 {
       _static_cache.block_size = block_size;
       _static_cache.ordered_length = 0;
       _static_cache_length = 0;
+      if (block_size > 0 && _device == Device::CUDA && !_static_cache.workspace)
+        _static_cache.workspace = std::make_shared<ops::SingleQueryAttention::Workspace>();
     }
 
     void TransformerDecoder::gather_state(const std::string& name,

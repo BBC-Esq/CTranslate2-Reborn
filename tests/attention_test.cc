@@ -569,6 +569,7 @@ struct StaticCacheParams {
   bool multi_query;
   dim_t window;
   FloatType type;
+  bool single_query = false;
 };
 
 class StaticCacheTest : public ::testing::TestWithParam<StaticCacheParams> {
@@ -586,7 +587,7 @@ static ComputeType float_compute_type(const DataType dtype) {
 }
 
 TEST_P(StaticCacheTest, MatchesGrowingCache) {
-  constexpr dim_t NUM_HEADS = 4, D_HEAD = 16;
+  constexpr dim_t NUM_HEADS = 4, D_HEAD = 64;  // A depth that SingleQueryAttention supports.
   constexpr dim_t D_MODEL = NUM_HEADS * D_HEAD;
   constexpr dim_t BATCH = 3, PROMPT = 5, STEPS = 20, BLOCK = 4, SEQUENCE_STEP = 14;
   const StaticCacheParams params = GetParam();
@@ -653,6 +654,8 @@ TEST_P(StaticCacheTest, MatchesGrowingCache) {
   StorageView static_output(dtype, device);
   layers::StaticCache static_cache;
   static_cache.block_size = BLOCK;
+  if (params.single_query)
+    static_cache.workspace = std::make_shared<ops::SingleQueryAttention::Workspace>();
   attention(prompt, prompt, &mask, growing_output, &growing_keys, &growing_values);
   attention(prompt, prompt, &mask, static_output, &static_keys, &static_values,
             nullptr, nullptr, nullptr, true, nullptr, /*offset=*/0, static_cache);
@@ -731,11 +734,12 @@ static std::string static_cache_test_name(
                              ? "MultiQuery"
                              : params.num_heads_kv == 4 ? "MultiHead" : "GroupedQuery");
   return (heads + (params.window > 0 ? "_Window" + std::to_string(params.window) : std::string())
+          + (params.single_query ? "_SingleQuery" : "")
           + "_" + dtype_name(params.type.dtype));
 }
 
 static std::vector<StaticCacheParams> static_cache_test_params(const FloatType& type) {
-  return {
+  std::vector<StaticCacheParams> params = {
     StaticCacheParams{4, false, 0, type},  // multi-head attention
     StaticCacheParams{2, false, 0, type},  // grouped-query attention
     StaticCacheParams{1, true, 0, type},   // multi-query attention, with merged time and heads
@@ -746,6 +750,13 @@ static std::vector<StaticCacheParams> static_cache_test_params(const FloatType& 
     StaticCacheParams{2, false, 4, type},
     StaticCacheParams{2, false, 5, type},
   };
+  if (type.device == Device::CUDA && type.dtype != DataType::FLOAT32) {
+    for (size_t i = 0, size = params.size(); i < size; ++i) {
+      params.emplace_back(params[i]);
+      params.back().single_query = true;
+    }
+  }
+  return params;
 }
 
 INSTANTIATE_TEST_SUITE_P(

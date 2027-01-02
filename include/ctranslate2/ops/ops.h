@@ -38,6 +38,7 @@
 #include "log.h"
 #include "rms_norm.h"
 #include "rms_norm_rotary.h"
+#include "single_query_attention.h"
 #include "tanh.h"
 #include "median_filter.h"
 #include "rotary.h"

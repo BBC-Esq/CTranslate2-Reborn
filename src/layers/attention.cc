@@ -995,32 +995,45 @@ namespace ctranslate2 {
       }
 
       StorageView& context = fused_proj;  // Reuse storage.
-      dot_product_attention(queries_proj,
-                            keys_proj,
-                            values_proj,
-                            lengths,
-                            _relative_position_keys,
-                            _relative_asymmetric_position_keys,
-                            _relative_position_values,
-                            _relative_attention_bias,
-                            _relative_left_max_position,
-                            _relative_right_max_position,
-                            _maximum_relative_position,
-                            context,
-                            attention,
-                            return_normalized_attention,
-                            _queries_scale,
-                            _is_decoder,
-                            bool(cached_keys),
-                            beam_size,
-                            _alibi,
-                            position_bias,
-                            interleaved_beam_layout,
-                            _absolute_window ? _sliding_window : 0,
-                            offset, _attn_logit_softcapping,
-                            _bidirectional_window, _prefer_tiled_attention,
-                            sliding_window ? _sliding_window : 0,
-                            num_static_keys);
+      const bool single_query = (num_static_keys > 0
+                                 && static_cache.workspace
+                                 && !values_lengths
+                                 && !attention
+                                 && !has_positional_scores()
+                                 && ops::SingleQueryAttention(_queries_scale, _attn_logit_softcapping)(
+                                   queries_proj,
+                                   keys_proj,
+                                   values_proj,
+                                   num_static_keys,
+                                   *static_cache.workspace,
+                                   context));
+      if (!single_query)
+        dot_product_attention(queries_proj,
+                              keys_proj,
+                              values_proj,
+                              lengths,
+                              _relative_position_keys,
+                              _relative_asymmetric_position_keys,
+                              _relative_position_values,
+                              _relative_attention_bias,
+                              _relative_left_max_position,
+                              _relative_right_max_position,
+                              _maximum_relative_position,
+                              context,
+                              attention,
+                              return_normalized_attention,
+                              _queries_scale,
+                              _is_decoder,
+                              bool(cached_keys),
+                              beam_size,
+                              _alibi,
+                              position_bias,
+                              interleaved_beam_layout,
+                              _absolute_window ? _sliding_window : 0,
+                              offset, _attn_logit_softcapping,
+                              _bidirectional_window, _prefer_tiled_attention,
+                              sliding_window ? _sliding_window : 0,
+                              num_static_keys);
 
       // Several queries were masked to their windows: keep the keys of the last window.
       if (sliding_window && values_lengths && cached_keys)

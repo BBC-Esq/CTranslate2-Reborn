@@ -1,7 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
+
 #include "ctranslate2/layers/common.h"
+#include "ctranslate2/ops/single_query_attention.h"
 #include "ctranslate2/padder.h"
 
 namespace ctranslate2 {
@@ -21,6 +24,8 @@ namespace ctranslate2 {
       // The cache of a sliding window becomes a ring once the window is full. Its positions were
       // last in order when this many positions were decoded.
       dim_t ordered_length = 0;
+      // Lets single steps use ops::SingleQueryAttention when it is set.
+      std::shared_ptr<ops::SingleQueryAttention::Workspace> workspace;
 
       // Returns the index of a position in the ring of a sliding window.
       dim_t ring_index(dim_t position, dim_t window) const {

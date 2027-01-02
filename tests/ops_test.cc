@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <set>
 #include "test_utils.h"
 #include "ctranslate2/layers/attention.h"
@@ -5592,6 +5593,103 @@ TEST(OpTest, AlibiAddCUDARowOffsetPast32Bits) {
   ops::Slide(2, rows - 1, 1)(x, last_row);
   const auto values = last_row.to_float32().to(Device::CPU).to_vector<float>();
   EXPECT_EQ(values, std::vector<float>(cols, 1.f));
+}
+#endif
+
+#if defined(CT2_WITH_CUDA) && !defined(CT2_USE_HIP)
+TEST(SingleQueryAttentionTest, MatchesReference) {
+  SKIP_IF_NO_DEVICE(Device::CUDA);
+  struct Case {
+    dim_t batch_size, heads_kv, group_size, depth, num_keys, capacity;
+    float softcap = 0;
+  };
+  std::vector<Case> cases = {
+    {1, 1, 1, 64, 1, 256},      // a single block for each key head
+    {1, 8, 2, 128, 15, 256},
+    {2, 3, 1, 96, 17, 64},
+    {1, 2, 7, 64, 300, 512},
+    {3, 8, 4, 128, 255, 256},
+    {1, 4, 2, 256, 2001, 2048},
+    {1, 1, 8, 256, 1000, 1024},
+    {2, 2, 3, 64, 8200, 8448},  // blocks with the maximum number of keys
+    {600, 1, 1, 64, 20, 32},    // more key heads than blocks are wanted
+    {2, 4, 2, 256, 300, 512, 1.5f},
+  };
+  // Key counts that leave any number of keys to the last iteration of a block.
+  for (const dim_t depth : {64, 96, 128, 256}) {
+    for (dim_t num_keys = 1; num_keys < 700; num_keys += 23)
+      cases.push_back({1, 2, 1 + num_keys % 8, depth, num_keys, 704});
+  }
+  ops::SingleQueryAttention::Workspace workspace;
+  const float scale = 0.5f;
+  uint32_t state = 1;
+  const auto fill = [&state](StorageView& x) {
+    for (dim_t i = 0; i < x.size(); ++i) {
+      state = state * 1664525 + 1013904223;
+      // These values are exact in BF16.
+      x.data<float>()[i] = (static_cast<int>(state >> 25) - 64) / 128.f;
+    }
+  };
+
+  for (const auto& c : cases) {
+    StorageView queries({c.batch_size, c.heads_kv * c.group_size, 1, c.depth}, DataType::FLOAT32);
+    StorageView keys({c.batch_size, c.heads_kv, c.capacity, c.depth}, DataType::FLOAT32);
+    StorageView values(keys.shape(), DataType::FLOAT32);
+    fill(queries);
+    fill(keys);
+    fill(values);
+
+    StorageView expected(queries.shape(), 0.f);
+    for (dim_t h = 0; h < c.batch_size * c.heads_kv * c.group_size; ++h) {
+      const dim_t cache_offset = (h / c.group_size) * c.capacity * c.depth;
+      const float* query = queries.data<float>() + h * c.depth;
+      std::vector<double> weights(c.num_keys);
+      for (dim_t k = 0; k < c.num_keys; ++k) {
+        const float* key = keys.data<float>() + cache_offset + k * c.depth;
+        weights[k] = scale * std::inner_product(query, query + c.depth, key, 0.0);
+        if (c.softcap != 0)
+          weights[k] = c.softcap * std::tanh(weights[k] / c.softcap);
+      }
+      const double max_score = *std::max_element(weights.begin(), weights.end());
+      double total = 0;
+      for (auto& weight : weights)
+        total += (weight = std::exp(weight - max_score));
+      for (dim_t i = 0; i < c.depth; ++i) {
+        double sum = 0;
+        for (dim_t k = 0; k < c.num_keys; ++k)
+          sum += weights[k] * values.data<float>()[cache_offset + k * c.depth + i];
+        expected.data<float>()[h * c.depth + i] = sum / total;
+      }
+    }
+
+    // The positions after num_keys must not be read.
+    for (dim_t h = 0; h < c.batch_size * c.heads_kv; ++h) {
+      for (dim_t i = c.num_keys * c.depth; i < c.capacity * c.depth; ++i) {
+        keys.data<float>()[h * c.capacity * c.depth + i] = std::numeric_limits<float>::quiet_NaN();
+        values.data<float>()[h * c.capacity * c.depth + i] = std::numeric_limits<float>::quiet_NaN();
+      }
+    }
+
+    for (const DataType dtype : {DataType::FLOAT16, DataType::BFLOAT16}) {
+      const StorageView q = queries.to(dtype).to(Device::CUDA);
+      const StorageView k = keys.to(dtype).to(Device::CUDA);
+      const StorageView v = values.to(dtype).to(Device::CUDA);
+      StorageView output(dtype, Device::CUDA);
+      // The workspace is reused, so launch several times.
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(ops::SingleQueryAttention(scale, c.softcap)(q, k, v, c.num_keys, workspace,
+                                                                output));
+        expect_storage_eq(output.to_float32().to(Device::CPU), expected,
+                          dtype == DataType::FLOAT16 ? 5e-4 : 3e-3);
+      }
+    }
+  }
+
+  // The other depths and types use the other operators.
+  const StorageView x({1, 2, 1, 80}, 1.f);
+  StorageView output(DataType::FLOAT16, Device::CUDA);
+  const StorageView x16 = x.to_float16().to(Device::CUDA);
+  EXPECT_FALSE(ops::SingleQueryAttention(scale)(x16, x16, x16, 1, workspace, output));
 }
 #endif
 

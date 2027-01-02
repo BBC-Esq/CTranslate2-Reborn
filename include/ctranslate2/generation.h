@@ -69,6 +69,11 @@ namespace ctranslate2 {
     // the same static prompt.
     bool cache_static_prompt = true;
 
+    // Let the KV cache of Transformer decoders grow by blocks of positions and write each step in
+    // place, instead of copying the cache at each step. This is faster for long contexts, for up
+    // to one block of unused positions. It has no effect on the Metal backend.
+    bool static_kv_cache = false;
+
     // Include the input tokens in the generation result.
     bool include_prompt_in_result = true;
 

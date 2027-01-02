@@ -31,6 +31,7 @@ namespace ctranslate2 {
                      size_t min_length,
                      const std::optional<std::vector<std::string>>& static_prompt,
                      bool cache_static_prompt,
+                     bool static_kv_cache,
                      bool include_prompt_in_result,
                      bool return_scores,
                      bool return_logits_vocab,
@@ -62,6 +63,7 @@ namespace ctranslate2 {
         options.return_logits_vocab = return_logits_vocab;
         options.return_alternatives = return_alternatives;
         options.cache_static_prompt = cache_static_prompt;
+        options.static_kv_cache = static_kv_cache;
         options.include_prompt_in_result = include_prompt_in_result;
         options.min_alternative_expansion_prob = min_alternative_expansion_prob;
         options.callback = std::move(callback);
@@ -203,6 +205,7 @@ namespace ctranslate2 {
              py::arg("min_length")=0,
              py::arg("static_prompt")=py::none(),
              py::arg("cache_static_prompt")=true,
+             py::arg("static_kv_cache")=false,
              py::arg("include_prompt_in_result")=true,
              py::arg("return_scores")=false,
              py::arg("return_logits_vocab")=false,
@@ -261,6 +264,9 @@ namespace ctranslate2 {
                      state for this prompt to accelerate future generations.
                    cache_static_prompt: Cache the model state after the static prompt and
                      reuse it for future generations using the same static prompt.
+                   static_kv_cache: Let the KV cache grow by blocks of 256 positions and write each
+                     step in place, instead of copying the cache at each step. This is faster for
+                     long contexts, but the cache can have up to 255 unused positions.
                    include_prompt_in_result: Include the :obj:`start_tokens` in the result.
                    return_scores: Include the scores in the output.
                    return_logits_vocab: Include log probs for each token in the output

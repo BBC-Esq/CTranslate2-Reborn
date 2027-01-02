@@ -1,5 +1,7 @@
 #include "ctranslate2/models/language_model.h"
 
+#include <optional>
+
 #include "ctranslate2/decoding.h"
 #include "ctranslate2/layers/transformer.h"
 
@@ -178,6 +180,30 @@ namespace ctranslate2 {
       }
     }
 
+    // Number of positions that a static KV cache adds when it is full.
+    constexpr dim_t static_cache_block_size = 256;
+
+    // Enables the static cache of the decoder for one generation.
+    class ScopedStaticCache {
+    public:
+      explicit ScopedStaticCache(layers::Decoder& decoder)
+        : _decoder(dynamic_cast<layers::TransformerDecoder*>(&decoder)) {
+        if (_decoder)
+          _decoder->set_static_cache_block_size(static_cache_block_size);
+      }
+
+      ~ScopedStaticCache() {
+        if (_decoder)
+          _decoder->set_static_cache_block_size(0);
+      }
+
+      ScopedStaticCache(const ScopedStaticCache&) = delete;
+      ScopedStaticCache& operator=(const ScopedStaticCache&) = delete;
+
+    private:
+      layers::TransformerDecoder* _decoder;
+    };
+
     std::vector<GenerationResult>
     DecoderReplica::run_generation(const std::vector<std::vector<std::string>>& start_tokens,
                                    const GenerationOptions& options) {
@@ -245,6 +271,12 @@ namespace ctranslate2 {
 
         decoding_options.start_step += static_prompt_ids.size();
       }
+
+      // The state of the static prompt has no spare positions, so that it can be cached for
+      // generations with and without a static KV cache.
+      std::optional<ScopedStaticCache> scoped_static_cache;
+      if (options.static_kv_cache)
+        scoped_static_cache.emplace(*_decoder);
 
       if (!options.include_prompt_in_result) {
         size_t min_prompt_length = start_ids[0].size();

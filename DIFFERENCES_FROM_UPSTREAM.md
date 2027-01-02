@@ -152,8 +152,11 @@ Three fixes added on 2027-01-01, also from upstream's development branch. With `
 
 ## AWQ models (2027-01-01)
 
-Upstream needs GPTQModel or AutoAWQ to convert an AWQ model, and with Transformers 5 the conversion stopped or gave a model that failed on the GPU. The converter now reads AWQ files itself, with Transformers 4 or 5 and without either package, and gives a clear error for quantized models it can't convert. AWQ versions of Qwen3.5 and Qwen3.8 can be converted too; upstream's engine can't run those.
+Upstream needs GPTQModel or AutoAWQ to convert an AWQ model, and with Transformers 5 the conversion stopped or gave a model that failed on the GPU. The converter now reads AWQ files itself, with Transformers 4 or 5 and without either package, and gives a clear error for quantized models it can't convert. AWQ versions of Qwen3.5 and Qwen3.8 can be converted too; upstream's engine can't run those. So can AWQ versions of Gemma and Gemma 2. Larger Gemma models such as Gemma 3 4B returned only NaN with AWQ, because their values overflow float16; they now run in bfloat16 outside the AWQ layers.
 
 - [Import GPTQModel before loading AWQ models on Transformers 5](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/46b6e2366209fc665f663f9c8289f995d0ca23d4) (replaced by the next commit)
 - [Read AWQ checkpoints without GPTQModel or AutoAWQ](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/d90d9be36cd49ab365d039e2861ffcb40778674d)
 - [Support AWQ checkpoints of Qwen3.5 and Qwen3.8](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/1ab6c6945d995f8a17504af8b387025dbf928f9c)
+- [Reject AWQ checkpoints of architectures without AWQ support](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/244648e23ba5c189d18a26d825d0af03fb60853b)
+- [Support AWQ checkpoints of Gemma and Gemma 2](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/2d62dbccf4da768740558bf4034b52989bcb84c2)
+- [Run Gemma AWQ models in bfloat16 outside the AWQ layers](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/57028bb4aa5f96bcbd50e7285fe3ddb1a8cec3da)

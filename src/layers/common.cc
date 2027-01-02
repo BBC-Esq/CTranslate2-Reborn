@@ -377,7 +377,7 @@ namespace ctranslate2 {
                             const StorageView* residual) const {
       switch (_quant_method) {
         case models::QUANTIZATION_TYPE::AWQ_GEMM:
-          if (input.dim(0) * input.dim(1) >= 1024) {
+          if (!ops::GemmAwq::is_row_supported(input) && input.dim(0) * input.dim(1) >= 1024) {
             StorageView weight_dequant(input.dtype(), input.device());
             ops::DequantizeAwq dequantize_awq_op;
             dequantize_awq_op(weight, qscale, *_qzero, weight_dequant);
@@ -477,10 +477,12 @@ namespace ctranslate2 {
         if (residual)
           ops::Add()(*residual, output, output);
       } else if (_qzero && _qscale) {
-        if (input.dtype() == DataType::FLOAT16) {
+        if (input.dtype() == DataType::FLOAT16
+            || (_quant_method == models::QUANTIZATION_TYPE::AWQ_GEMM
+                && ops::GemmAwq::is_row_supported(input))) {
           forward_awq(input, *weight, *qscale, output, _activation_type, bias, residual);
         } else {
-          // The AWQ kernels only run in FP16, but the scales found by AWQ can make the inputs and
+          // The other AWQ kernels only run in FP16, but the scales found by AWQ can make the inputs and
           // outputs of a layer exceed its range. The layer is linear, so run it on smaller inputs
           // and scale its outputs back. Powers of 2 keep the scaling exact.
           constexpr float range_scale = 64;

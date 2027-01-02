@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "test_utils.h"
 #include "ctranslate2/layers/layers.h"
 #include "ctranslate2/padder.h"
@@ -47,6 +49,81 @@ TEST(LayerTest, AwqGemmPackedWeights) {
       for (dim_t i = 0; i < expected.size(); ++i)
         expected.data<float16_t>()[i] = float16_t((3 * 64 + 32) * (i % 8 - 1));
       expect_storage_eq(output, expected);
+    }
+  }
+}
+
+TEST(LayerTest, AwqGemmSingleRow) {
+  SKIP_IF_NO_DEVICE(Device::CUDA);
+#ifndef CT2_USE_HIP
+  const auto& props = ctranslate2::cuda::get_device_properties();
+  if (props.major * 10 + props.minor < 75)
+    GTEST_SKIP() << "AWQ requires compute capability 7.5";
+#endif
+  constexpr dim_t inputs = 1152;
+  const auto hash = [](uint32_t x) {
+    x = (x ^ (x >> 16)) * 0x45d9f3b;
+    x = (x ^ (x >> 16)) * 0x45d9f3b;
+    return x ^ (x >> 16);
+  };
+
+  class AwqModel : public models::Model {
+  public:
+    AwqModel(const StorageView& weight,
+             const StorageView& zero,
+             const StorageView& scale,
+             ComputeType compute_type) {
+      set_quant_method(models::QUANTIZATION_TYPE::AWQ_GEMM);
+      register_variable("dense/weight", StorageView(weight));
+      register_variable("dense/weight_zero", StorageView(zero));
+      register_variable("dense/weight_scale", StorageView(scale));
+      set_compute_type(compute_type, Device::CUDA, 0, false);
+      set_device(Device::CUDA);
+    }
+    std::unique_ptr<Model> clone() const override { return nullptr; }
+  };
+
+  for (const dim_t outputs : {64, 192, 2048}) {
+    for (const dim_t group_size : {32, 64, 128}) {
+      const dim_t groups = inputs / group_size;
+      StorageView weight({inputs, outputs / 8}, DataType::INT32);
+      StorageView zero({groups, outputs / 8}, DataType::INT32);
+      StorageView scale({groups, outputs}, DataType::FLOAT16);
+      StorageView input({1, 1, inputs}, DataType::FLOAT32);
+      for (dim_t i = 0; i < weight.size(); ++i)
+        weight.data<int32_t>()[i] = hash(i + 1);
+      for (dim_t i = 0; i < zero.size(); ++i)
+        zero.data<int32_t>()[i] = hash(i + 1000003);
+      for (dim_t i = 0; i < scale.size(); ++i)
+        scale.data<float16_t>()[i] = float16_t((hash(i + 2000003) % 64 + 1) / 4096.f);
+      for (dim_t i = 0; i < inputs; ++i)
+        input.data<float>()[i] = (static_cast<int>(hash(i + 3000003) % 129) - 64) / 32.f;
+
+      StorageView expected({1, 1, outputs}, 0.f);
+      const int order[] = {0, 2, 4, 6, 1, 3, 5, 7};
+      for (dim_t i = 0; i < inputs; ++i) {
+        for (dim_t j = 0; j < outputs; ++j) {
+          const dim_t word = j / 8;
+          const int shift = 4 * static_cast<int>(std::find(order, order + 8, j % 8) - order);
+          const dim_t group = i / group_size;
+          const int q = (weight.at<int32_t>({i, word}) >> shift) & 15;
+          const int z = (zero.at<int32_t>({group, word}) >> shift) & 15;
+          expected.data<float>()[j] += (input.data<float>()[i] * (q - z)
+                                        * float(scale.at<float16_t>({group, j})));
+        }
+      }
+
+      for (const auto compute_type : {ComputeType::FLOAT16, ComputeType::BFLOAT16}) {
+        const DataType dtype = (compute_type == ComputeType::FLOAT16
+                                ? DataType::FLOAT16 : DataType::BFLOAT16);
+        AwqModel model(weight, zero, scale, compute_type);
+        layers::Dense dense(model, "dense");
+        StorageView output(dtype, Device::CUDA);
+        dense(input.to(dtype).to(Device::CUDA), output);
+        EXPECT_EQ(output.dtype(), dtype);
+        expect_storage_eq(output.to_float32().to(Device::CPU), expected,
+                          dtype == DataType::FLOAT16 ? 2e-2 : 6e-2);
+      }
     }
   }
 }

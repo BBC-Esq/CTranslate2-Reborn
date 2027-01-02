@@ -1,3 +1,4 @@
+#include "cuda/helpers.h"
 #include "cuda/utils.h"
 #include "dequantize.cuh"
 #ifdef CT2_USE_HIP
@@ -480,6 +481,157 @@ namespace ctranslate2 {
       }
 #endif
     }
+
+#ifndef CT2_USE_HIP
+    // Multiplies a single row, as in decoding, by the 4-bit weights. The warps of a block split the
+    // input channels and the block adds up their sums, so the output needs no other kernel. The sums
+    // are in FP32: FP16 and BF16 inputs need no scaling to stay in range.
+    template <int num_warps, typename T>
+    __global__ void gemm_row_4bit_kernel(const T* __restrict__ input,
+                                         const uint32_t* __restrict__ weight,
+                                         const half* __restrict__ scales,
+                                         const uint32_t* __restrict__ zeros,
+                                         int input_size,
+                                         int output_size,
+                                         int group_size,
+                                         T* __restrict__ output) {
+      constexpr int block_outputs = 64;
+      constexpr int block_words = block_outputs / 8;  // A word packs the weights of 8 outputs.
+      constexpr int warp_rows = 32 / block_words;     // Weight rows read by a warp in one load.
+      constexpr int unit_rows = 32;                   // The group size is a multiple of 32.
+      constexpr int unit_loads = unit_rows / warp_rows;
+      __shared__ float partial_sums[num_warps * warp_rows][block_outputs];
+
+      const int word = threadIdx.x % block_words;
+      const int warp_row = threadIdx.x / block_words;
+      const int warp = threadIdx.y;
+      const int row_words = output_size / 8;
+      const int column = blockIdx.x * block_words + word;
+      const int num_units = input_size / unit_rows;
+      const int group_units = group_size / unit_rows;
+      const int begin = num_units * warp / num_warps;
+      const int end = num_units * (warp + 1) / num_warps;
+
+      float sums[8] = {0};
+      float group_sums[8] = {0};
+      float input_sum = 0;
+
+      for (int unit = begin; unit < end; ++unit) {
+        const int first_row = unit * unit_rows + warp_row;
+        uint32_t words[unit_loads];
+        float values[unit_loads];
+
+        #pragma unroll
+        for (int i = 0; i < unit_loads; ++i)
+          words[i] = weight[static_cast<size_t>(first_row + i * warp_rows) * row_words + column];
+        #pragma unroll
+        for (int i = 0; i < unit_loads; ++i)
+          values[i] = static_cast<float>(input[first_row + i * warp_rows]);
+
+        #pragma unroll
+        for (int i = 0; i < unit_loads; ++i) {
+          input_sum += values[i];
+          #pragma unroll
+          for (int n = 0; n < 8; ++n) {
+            // Put the 4 bits q at the top of the mantissa of 1.0 to get 1 + q / 16, which is exact
+            // and cheaper than a conversion.
+            const int shift = 19 - 4 * n;
+            const uint32_t bits = shift >= 0 ? words[i] << (shift & 31) : words[i] >> (-shift & 31);
+            const float q = __uint_as_float((bits & 0x780000u) | 0x3f800000u);
+            group_sums[n] = fmaf(q, values[i], group_sums[n]);
+          }
+        }
+
+        if (unit + 1 == end || (unit + 1) % group_units == 0) {
+          const int group = unit / group_units;
+          const uint32_t zero_word = zeros[group * row_words + column];
+          const uint4 scale_words = *reinterpret_cast<const uint4*>(
+            scales + static_cast<size_t>(group) * output_size + column * 8);
+          const half* group_scales = reinterpret_cast<const half*>(&scale_words);
+
+          #pragma unroll
+          for (int n = 0; n < 8; ++n) {
+            // AWQ packs the outputs in the order 0, 2, 4, 6, 1, 3, 5, 7.
+            const int i = n < 4 ? 2 * n : 2 * n - 7;
+            const float zero = (zero_word >> (4 * n)) & 15;
+            sums[i] += (static_cast<float>(group_scales[i])
+                        * (16.f * group_sums[n] - (16.f + zero) * input_sum));
+            group_sums[n] = 0;
+          }
+          input_sum = 0;
+        }
+      }
+
+      #pragma unroll
+      for (int i = 0; i < 8; ++i)
+        partial_sums[warp * warp_rows + warp_row][word * 8 + i] = sums[i];
+      __syncthreads();
+
+      const int thread = threadIdx.y * 32 + threadIdx.x;
+      if (thread < block_outputs) {
+        float sum = 0;
+        #pragma unroll
+        for (int i = 0; i < num_warps * warp_rows; ++i)
+          sum += partial_sums[i][thread];
+        output[blockIdx.x * block_outputs + thread] = T(sum);
+      }
+    }
+
+    template <typename T>
+    static void launch_gemm_row(const StorageView& a,
+                                const StorageView& b,
+                                const StorageView& scale,
+                                const StorageView& zero,
+                                StorageView& c) {
+      const int input_size = a.dim(-1);
+      const int output_size = b.dim(1) * 8;
+      const int group_size = input_size / scale.dim(0);
+      const dim3 blocks(output_size / 64);
+      const auto* input = cuda::device_cast(a.data<T>());
+      const auto* weight = reinterpret_cast<const uint32_t*>(b.data<int>());
+      const auto* scales = reinterpret_cast<const half*>(scale.data<float16_t>());
+      const auto* zeros = reinterpret_cast<const uint32_t*>(zero.data<int>());
+      auto* output = cuda::device_cast(c.data<T>());
+
+      // Few outputs make few blocks: use more warps to keep enough loads in flight.
+      if (input_size >= output_size)
+        gemm_row_4bit_kernel<32><<<blocks, dim3(32, 32), 0, cuda::get_cuda_stream()>>>(
+          input, weight, scales, zeros, input_size, output_size, group_size, output);
+      else
+        gemm_row_4bit_kernel<16><<<blocks, dim3(32, 16), 0, cuda::get_cuda_stream()>>>(
+          input, weight, scales, zeros, input_size, output_size, group_size, output);
+    }
+
+    bool GemmAwq::is_row_supported(const StorageView& a) {
+      return (a.device() == Device::CUDA
+              && (a.dtype() == DataType::FLOAT16 || a.dtype() == DataType::BFLOAT16)
+              && !a.empty()
+              && a.size() == a.dim(-1));
+    }
+
+    void GemmAwq::compute_row(const StorageView& a,
+                              const StorageView& b,
+                              const StorageView& scale,
+                              const StorageView& zero,
+                              StorageView& c) const {
+      const dim_t input_size = a.dim(-1);
+      const dim_t output_size = b.dim(1) * 8;
+      const dim_t group_size = input_size / scale.dim(0);
+      if (output_size % 64 != 0)
+        throw std::invalid_argument("OC is not multiple of cta_N = 64");
+      if (group_size % 32 != 0)
+        throw std::invalid_argument("Group size should be a multiple of 32");
+
+      Shape output_shape(a.shape());
+      output_shape.back() = output_size;
+      c.resize(std::move(output_shape));
+
+      if (a.dtype() == DataType::FLOAT16)
+        launch_gemm_row<float16_t>(a, b, scale, zero, c);
+      else
+        launch_gemm_row<bfloat16_t>(a, b, scale, zero, c);
+    }
+#endif
 
     template <Device D, typename In, typename Out>
     void GemmAwq::compute(const StorageView& a,

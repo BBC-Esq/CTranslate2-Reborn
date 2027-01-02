@@ -102,8 +102,16 @@ def _normalize_module_name(name):
     )
 
 
-def _get_awq_model_class(model_class, awq_config, tensor_names):
+def _get_awq_model_class(model_class, config, awq_config, tensor_names):
     """Makes Transformers load the packed AWQ tensors without an AWQ library."""
+    if hasattr(model_class, "_model_mapping"):
+        # An AutoModel class would load the regular model class.
+        if type(config) not in model_class._model_mapping:
+            raise NotImplementedError(
+                "AWQ checkpoints can't be loaded with the model code of their repository"
+            )
+        model_class = model_class._model_mapping[type(config)]
+
     quant_type = _SUPPORTED_QUANTIZATION[awq_config.version]
     quantized = {
         _normalize_module_name(name[: -len(".qweight")])
@@ -346,7 +354,7 @@ class TransformersConverter(Converter):
             awq_config = _get_awq_config(config)
             if awq_config is not None:
                 model_class = _get_awq_model_class(
-                    model_class, awq_config, self._get_tensor_names()
+                    model_class, config, awq_config, self._get_tensor_names()
                 )
                 # The AWQ kernels run in FP16.
                 kwargs["dtype"] = torch.float16

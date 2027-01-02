@@ -2691,6 +2691,31 @@ def test_awq_rejects_unsupported_architecture(tmp_path):
         _load_awq_spec(tmp_path)
 
 
+@pytest.mark.parametrize("version,group_size", [("gemm", 32), ("gemv", 64)])
+def test_awq_phi3(tmp_path, version, group_size):
+    """Phi-3 has fused projections, and its loader uses an AutoModel class."""
+    pytest.importorskip("transformers")
+    tensors = _save_awq_model(
+        tmp_path, version, "Phi3Config", "Phi3ForCausalLM", group_size, pad_token_id=0
+    )
+    layer = _load_awq_spec(tmp_path).decoder.layer[1]
+    prefix = "model.layers.1."
+    np.testing.assert_array_equal(
+        layer.self_attention.linear[0].weight.numpy(),
+        tensors[prefix + "self_attn.qkv_proj.qweight"].numpy(),
+    )
+    np.testing.assert_array_equal(
+        np.concatenate(
+            [
+                layer.ffn.linear_0.weight.numpy(),
+                layer.ffn.linear_0_noact.weight.numpy(),
+            ],
+            axis=1 if version == "gemm" else 0,
+        ),
+        tensors[prefix + "mlp.gate_up_proj.qweight"].numpy(),
+    )
+
+
 def test_awq_rejects_unknown_tensor_names(tmp_path):
     pytest.importorskip("transformers")
     from safetensors.torch import save_file

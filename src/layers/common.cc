@@ -480,11 +480,18 @@ namespace ctranslate2 {
         if (input.dtype() == DataType::FLOAT16) {
           forward_awq(input, *weight, *qscale, output, _activation_type, bias, residual);
         } else {
-          // The AWQ kernels only run in FP16.
+          // The AWQ kernels only run in FP16, but the scales found by AWQ can make the inputs and
+          // outputs of a layer exceed its range. The layer is linear, so run it on smaller inputs
+          // and scale its outputs back. Powers of 2 keep the scaling exact.
+          constexpr float range_scale = 64;
+          const DataType dtype = input.dtype();
+          StorageView scaled(dtype, input.device());
+          ops::Mul()(input, StorageView(1 / range_scale).to(dtype), scaled);
           StorageView half_output(DataType::FLOAT16, input.device());
-          forward_awq(input.to(DataType::FLOAT16), *weight, *qscale, half_output,
+          forward_awq(scaled.to(DataType::FLOAT16), *weight, *qscale, half_output,
                       nullptr, nullptr, nullptr);
-          output = half_output.to(input.dtype());
+          scaled = half_output.to(dtype);
+          ops::Mul()(scaled, StorageView(range_scale).to(dtype), output);
           ops::apply_bias_and_activation(output, bias, _activation_type, residual);
         }
       } else {

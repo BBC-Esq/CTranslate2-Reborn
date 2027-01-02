@@ -2946,3 +2946,49 @@ def test_awq_compute_type(tmp_path, architecture, compute_type):
     assert generator.compute_type == compute_type
     result = generator.generate_batch([["5", "6"]], max_length=4, sampling_topk=1)
     assert len(result[0].sequences_ids[0]) > 0
+
+
+@pytest.mark.skipif(
+    not ctranslate2.get_cuda_device_count(), reason="The AWQ kernels require CUDA"
+)
+@pytest.mark.parametrize("version,group_size", [("gemm", 32), ("gemv", 64)])
+@pytest.mark.parametrize("length", [4, 1100])
+def test_awq_activations_over_the_fp16_range(tmp_path, version, group_size, length):
+    """AWQ can scale the outputs of a layer up, and the weights of the next one down."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from safetensors.torch import save_file
+
+    if "bfloat16" not in ctranslate2.get_supported_compute_types("cuda"):
+        pytest.skip("Requires bfloat16")
+
+    torch.manual_seed(0)
+    source = tmp_path / "source"
+    tensors = _save_awq_model(
+        source, version, "Gemma2Config", "Gemma2ForCausalLM", group_size
+    )
+    tokens = [[str(3 + i * 7 % 60) for i in range(length)]]
+    results = []
+    for name, factor in (("regular", 1), ("scaled", 2**14)):
+        path = tmp_path / name
+        (path / "ct2").mkdir(parents=True)
+        shutil.copy(source / "config.json", path)
+        scaled = dict(tensors)
+        for key, value in tensors.items():
+            if key.endswith("gate_proj.scales"):
+                scaled[key] = value / 32
+            elif key.endswith("up_proj.scales"):
+                scaled[key] = value / 32 * factor
+            elif key.endswith("down_proj.scales"):
+                scaled[key] = value / factor
+        save_file(scaled, path / "model.safetensors", metadata={"format": "pt"})
+        _load_awq_spec(path).save(str(path / "ct2"))
+        generator = ctranslate2.Generator(
+            str(path / "ct2"), device="cuda", compute_type="bfloat16"
+        )
+        logits = generator.forward_batch(tokens).to(ctranslate2.DataType.float32)
+        results.append(np.array(logits.to_device(ctranslate2.Device.cpu)))
+
+    regular, scaled = results
+    assert np.isfinite(scaled).all()
+    assert np.abs(scaled - regular).max() < 0.1 * np.abs(regular).max()

@@ -2307,6 +2307,11 @@ class GemmaLoader(ModelLoader):
             model.config, "hidden_activation", "gelu_pytorch_tanh"
         )
 
+        awq_config = _get_awq_config(model.config)
+        quant_type = common_spec.Quantization.CT2
+        if awq_config is not None:
+            quant_type = _SUPPORTED_QUANTIZATION[awq_config.version]
+
         spec = transformer_spec.TransformerDecoderModelSpec.from_config(
             num_layers,
             num_heads,
@@ -2323,9 +2328,12 @@ class GemmaLoader(ModelLoader):
             rotary_base=getattr(model.config, "rope_theta", 10000),
             num_heads_kv=num_heads_kv,
             head_dim=model.config.head_dim,
+            quant_type=quant_type,
+            quant_group_size=awq_config.group_size if awq_config else None,
+            quant_bits=awq_config.bits if awq_config else None,
         )
 
-        self.set_decoder(spec.decoder, model.model)
+        self.set_decoder(spec.decoder, model.model, quant_type)
         self.set_linear(spec.decoder.projection, model.lm_head)
         spec.decoder.embeddings.multiply_by_sqrt_depth = model.config.hidden_size**0.5
         return spec
@@ -2354,7 +2362,7 @@ class GemmaLoader(ModelLoader):
         spec.gamma = layer_norm.weight
         spec.layer_norm_use_residual = True
 
-    def set_decoder(self, spec, module):
+    def set_decoder(self, spec, module, quant_type=common_spec.Quantization.CT2):
         spec.scale_embeddings = True
         spec.start_from_zero_embedding = False
         self.set_embeddings(spec.embeddings, module.embed_tokens)
@@ -2368,17 +2376,39 @@ class GemmaLoader(ModelLoader):
                 layer_spec.ffn.layer_norm, layer.post_attention_layernorm
             )
 
-            wq = layer.self_attn.q_proj.weight
-            wk = layer.self_attn.k_proj.weight
-            wv = layer.self_attn.v_proj.weight
-            wo = layer.self_attn.o_proj.weight
+            split_layers = [common_spec.LinearSpec() for _ in range(3)]
+            for split_layer, projection in zip(
+                split_layers,
+                (
+                    layer.self_attn.q_proj,
+                    layer.self_attn.k_proj,
+                    layer.self_attn.v_proj,
+                ),
+            ):
+                self.set_linear(split_layer, projection, quant_type=quant_type)
+            if quant_type == common_spec.Quantization.CT2:
+                utils.fuse_linear(layer_spec.self_attention.linear[0], split_layers)
+            else:
+                utils.fuse_linear_prequant(
+                    layer_spec.self_attention.linear[0],
+                    split_layers,
+                    1 if quant_type == common_spec.Quantization.AWQ_GEMM else 0,
+                )
+            self.set_linear(
+                layer_spec.self_attention.linear[1],
+                layer.self_attn.o_proj,
+                quant_type=quant_type,
+            )
 
-            layer_spec.self_attention.linear[0].weight = torch.cat([wq, wk, wv])
-            layer_spec.self_attention.linear[1].weight = wo
-
-            self.set_linear(layer_spec.ffn.linear_0, layer.mlp.gate_proj)
-            self.set_linear(layer_spec.ffn.linear_0_noact, layer.mlp.up_proj)
-            self.set_linear(layer_spec.ffn.linear_1, layer.mlp.down_proj)
+            self.set_linear(
+                layer_spec.ffn.linear_0, layer.mlp.gate_proj, quant_type=quant_type
+            )
+            self.set_linear(
+                layer_spec.ffn.linear_0_noact, layer.mlp.up_proj, quant_type=quant_type
+            )
+            self.set_linear(
+                layer_spec.ffn.linear_1, layer.mlp.down_proj, quant_type=quant_type
+            )
 
             delattr(layer, "self_attn")
             delattr(layer, "mlp")
@@ -2403,6 +2433,11 @@ class Gemma2Loader(ModelLoader):
             model.config, "hidden_activation", "gelu_pytorch_tanh"
         )
 
+        awq_config = _get_awq_config(model.config)
+        quant_type = common_spec.Quantization.CT2
+        if awq_config is not None:
+            quant_type = _SUPPORTED_QUANTIZATION[awq_config.version]
+
         spec = transformer_spec.TransformerDecoderModelSpec.from_config(
             num_layers,
             num_heads,
@@ -2419,6 +2454,9 @@ class Gemma2Loader(ModelLoader):
             rotary_base=getattr(model.config, "rope_theta", 10000),
             num_heads_kv=num_heads_kv,
             head_dim=model.config.head_dim,
+            quant_type=quant_type,
+            quant_group_size=awq_config.group_size if awq_config else None,
+            quant_bits=awq_config.bits if awq_config else None,
             pre_post_layer_norm=True,
         )
 
@@ -2449,7 +2487,7 @@ class Gemma2Loader(ModelLoader):
             if softcap is not None and softcap > 0:
                 layer_spec.self_attention.attn_logit_softcapping = np.float32(softcap)
 
-        self.set_decoder(spec.decoder, model.model)
+        self.set_decoder(spec.decoder, model.model, quant_type)
         self.set_linear(spec.decoder.projection, model.lm_head)
         spec.decoder.embeddings.multiply_by_sqrt_depth = model.config.hidden_size**0.5
         final_softcap = getattr(model.config, "final_logit_softcapping", None)
@@ -2481,7 +2519,7 @@ class Gemma2Loader(ModelLoader):
         spec.gamma = layer_norm.weight
         spec.layer_norm_use_residual = True
 
-    def set_decoder(self, spec, module):
+    def set_decoder(self, spec, module, quant_type=common_spec.Quantization.CT2):
         spec.scale_embeddings = True
         spec.start_from_zero_embedding = False
         self.set_embeddings(spec.embeddings, module.embed_tokens)
@@ -2502,17 +2540,39 @@ class Gemma2Loader(ModelLoader):
                 layer_spec.post_feedforward_layer_norm, layer.post_feedforward_layernorm
             )
 
-            wq = layer.self_attn.q_proj.weight
-            wk = layer.self_attn.k_proj.weight
-            wv = layer.self_attn.v_proj.weight
-            wo = layer.self_attn.o_proj.weight
+            split_layers = [common_spec.LinearSpec() for _ in range(3)]
+            for split_layer, projection in zip(
+                split_layers,
+                (
+                    layer.self_attn.q_proj,
+                    layer.self_attn.k_proj,
+                    layer.self_attn.v_proj,
+                ),
+            ):
+                self.set_linear(split_layer, projection, quant_type=quant_type)
+            if quant_type == common_spec.Quantization.CT2:
+                utils.fuse_linear(layer_spec.self_attention.linear[0], split_layers)
+            else:
+                utils.fuse_linear_prequant(
+                    layer_spec.self_attention.linear[0],
+                    split_layers,
+                    1 if quant_type == common_spec.Quantization.AWQ_GEMM else 0,
+                )
+            self.set_linear(
+                layer_spec.self_attention.linear[1],
+                layer.self_attn.o_proj,
+                quant_type=quant_type,
+            )
 
-            layer_spec.self_attention.linear[0].weight = torch.cat([wq, wk, wv])
-            layer_spec.self_attention.linear[1].weight = wo
-
-            self.set_linear(layer_spec.ffn.linear_0, layer.mlp.gate_proj)
-            self.set_linear(layer_spec.ffn.linear_0_noact, layer.mlp.up_proj)
-            self.set_linear(layer_spec.ffn.linear_1, layer.mlp.down_proj)
+            self.set_linear(
+                layer_spec.ffn.linear_0, layer.mlp.gate_proj, quant_type=quant_type
+            )
+            self.set_linear(
+                layer_spec.ffn.linear_0_noact, layer.mlp.up_proj, quant_type=quant_type
+            )
+            self.set_linear(
+                layer_spec.ffn.linear_1, layer.mlp.down_proj, quant_type=quant_type
+            )
 
             delattr(layer, "self_attn")
             delattr(layer, "mlp")

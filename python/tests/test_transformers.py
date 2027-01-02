@@ -2603,7 +2603,7 @@ def _load_awq_spec(path):
 
 @pytest.mark.parametrize("version,group_size", [("gemm", 32), ("gemv", 64)])
 @pytest.mark.parametrize(
-    "architecture", ["Llama", "Mistral", "Qwen2", "Qwen3", "Gemma3"]
+    "architecture", ["Llama", "Mistral", "Qwen2", "Qwen3", "Gemma", "Gemma2", "Gemma3"]
 )
 def test_awq_checkpoint_is_read_without_awq_library(
     tmp_path, architecture, version, group_size

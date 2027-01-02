@@ -781,3 +781,72 @@ INSTANTIATE_TEST_SUITE_P(
   ::testing::ValuesIn(static_cache_test_params(FloatType{Device::CUDA, DataType::BFLOAT16, 1e-2})),
   static_cache_test_name);
 #endif
+
+class CausalAttentionTest : public ::testing::TestWithParam<FloatType> {
+};
+
+// The attention of a long causal sequence is computed for a block of queries at a time.
+TEST_P(CausalAttentionTest, BlocksMatchWholeSequence) {
+  const FloatType type = GetParam();
+  SKIP_IF_NO_DEVICE(type.device);
+  struct Case {
+    dim_t heads_kv, num_queries, num_cached_keys, spare_keys, window;
+    float softcap;
+  };
+  const std::vector<Case> cases = {
+    {4, 600, 0, 0, 0, 0},
+    {2, 513, 0, 0, 0, 0},     // the last block has a single query
+    {2, 600, 70, 0, 0, 0},    // after cached keys
+    {1, 600, 70, 100, 0, 0},  // with a static cache
+    {2, 600, 70, 0, 300, 0},  // with a sliding window
+    {4, 600, 0, 0, 0, 2},
+  };
+  constexpr dim_t batch_size = 2, num_heads = 4, depth = 16;
+
+  for (const auto& c : cases) {
+    const dim_t num_keys = c.num_cached_keys + c.num_queries;
+    uint32_t state = 1;
+    const auto make_input = [&](dim_t heads, dim_t time) {
+      StorageView x({batch_size, heads, time, depth}, DataType::FLOAT32);
+      for (dim_t i = 0; i < x.size(); ++i) {
+        state = state * 1664525 + 1013904223;
+        x.data<float>()[i] = (static_cast<int>(state >> 25) - 64) / 64.f;
+      }
+      return x.to(type.dtype).to(type.device);
+    };
+    const StorageView queries = make_input(num_heads, c.num_queries);
+    const StorageView keys = make_input(c.heads_kv, num_keys + c.spare_keys);
+    const StorageView values = make_input(c.heads_kv, num_keys + c.spare_keys);
+
+    StorageView lengths({batch_size, num_heads, c.num_queries}, DataType::INT32);
+    for (dim_t i = 0; i < lengths.size(); ++i)
+      lengths.data<int32_t>()[i] = c.num_cached_keys + i % c.num_queries + 1;
+    lengths = lengths.to(type.device);
+
+    const auto attend = [&](bool causal) {
+      StorageView output(type.dtype, type.device);
+      layers::dot_product_attention(queries, keys, values, &lengths,
+                                    nullptr, nullptr, nullptr, nullptr, 0, 0, 0,
+                                    output, nullptr, true, 0.25f, true, true, 1,
+                                    nullptr, nullptr, false, 0, c.num_cached_keys, c.softcap,
+                                    0, false, c.window, c.spare_keys > 0 ? num_keys : 0, causal);
+      return output.to_float32().to(Device::CPU);
+    };
+    expect_storage_eq(attend(/*causal=*/true), attend(/*causal=*/false), type.error);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  CPU,
+  CausalAttentionTest,
+  ::testing::Values(FloatType{Device::CPU, DataType::FLOAT32, 1e-5}),
+  fp_test_name);
+#ifdef CT2_WITH_CUDA
+INSTANTIATE_TEST_SUITE_P(
+  CUDA,
+  CausalAttentionTest,
+  ::testing::Values(FloatType{Device::CUDA, DataType::FLOAT32, 1e-5},
+                    FloatType{Device::CUDA, DataType::FLOAT16, 2e-3},
+                    FloatType{Device::CUDA, DataType::BFLOAT16, 1e-2}),
+  fp_test_name);
+#endif

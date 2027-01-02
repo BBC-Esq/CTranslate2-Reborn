@@ -197,6 +197,17 @@ namespace ctranslate2 {
       return converted;
     }
 
+    // Returns how many queries of a causal sequence to process at once. Blocks of 256 are the fastest
+    // with long sequences, and large batches use smaller ones to bound the size of the scores.
+    static dim_t get_attention_block_size(const StorageView& queries, const dim_t num_keys) {
+      constexpr dim_t max_block_size = 256;
+      constexpr dim_t min_block_size = 32;
+      constexpr dim_t max_scores = 128 * 1024 * 1024;
+      const dim_t query_scores = std::max(queries.dim(0) * queries.dim(1) * num_keys, dim_t(1));
+      const dim_t block_size = max_scores / query_scores / min_block_size * min_block_size;
+      return std::min(std::max(block_size, min_block_size), max_block_size);
+    }
+
     void dot_product_attention(const StorageView& queries,
                                const StorageView& keys,
                                const StorageView& values,
@@ -223,7 +234,8 @@ namespace ctranslate2 {
                                dim_t bidirectional_window,
                                bool allow_tiled_attention,
                                dim_t sliding_window,
-                               dim_t num_keys) {
+                               dim_t num_keys,
+                               bool causal) {
       PROFILE("dot_product_attention");
 
       // With a static cache, the keys and values are preallocated for more positions than were
@@ -281,8 +293,68 @@ namespace ctranslate2 {
                               position_bias,
                               false, window, offset, attn_logit_softcapping,
                               bidirectional_window, allow_tiled_attention, sliding_window,
-                              num_keys);
+                              num_keys, causal);
         transpose_op(standard_output, output);
+        return;
+      }
+
+      // The scores of a long sequence take much more memory than anything else: there is one for
+      // each head and pair of positions. So compute them for a block of queries at a time, which
+      // also skips the keys that come after the block.
+      const dim_t num_queries = queries.dim(-2);
+      const dim_t block_size = (causal && values_lengths && queries.rank() == 4
+                                && queries.device() != Device::MPS
+                                && key_length >= num_queries
+                                ? get_attention_block_size(queries, key_length)
+                                : num_queries);
+      if (num_queries > block_size
+          && !window && !bidirectional_window
+          && !relative_position_keys
+          && !relative_asymmetric_position_keys
+          && !relative_position_values
+          && !relative_attention_bias
+          && !alibi
+          && !attention) {
+        StorageView lengths(DataType::INT32, queries.device());
+        lengths.shallow_copy(const_cast<StorageView&>(*values_lengths));
+        lengths.reshape({queries.dim(0), queries.dim(1), num_queries});
+
+        std::vector<StorageView> outputs;
+        outputs.reserve(ceil_divide(num_queries, block_size));
+        for (dim_t start = 0; start < num_queries; start += block_size) {
+          const dim_t size = std::min(block_size, num_queries - start);
+          StorageView block_queries(queries.dtype(), queries.device());
+          StorageView block_lengths(DataType::INT32, queries.device());
+          ops::Slide(2, start, size)(queries, block_queries);
+          ops::Slide(2, start, size)(lengths, block_lengths);
+
+          // The queries are the last positions of the keys.
+          const dim_t block_keys = key_length - num_queries + start + size;
+          outputs.emplace_back(queries.dtype(), queries.device());
+          dot_product_attention(block_queries,
+                                keys,
+                                values,
+                                &block_lengths,
+                                nullptr, nullptr, nullptr, nullptr, 0, 0, 0,
+                                outputs.back(),
+                                nullptr,
+                                return_normalized_attention,
+                                queries_scale,
+                                is_decoder,
+                                with_cache,
+                                beam_size,
+                                nullptr,
+                                nullptr,
+                                false, 0, offset, attn_logit_softcapping,
+                                0, allow_tiled_attention, sliding_window,
+                                block_keys);
+        }
+
+        std::vector<const StorageView*> blocks;
+        blocks.reserve(outputs.size());
+        for (const auto& block : outputs)
+          blocks.emplace_back(&block);
+        ops::Concat(2)(blocks, output);
         return;
       }
 
@@ -1033,7 +1105,8 @@ namespace ctranslate2 {
                               offset, _attn_logit_softcapping,
                               _bidirectional_window, _prefer_tiled_attention,
                               sliding_window ? _sliding_window : 0,
-                              num_static_keys);
+                              num_static_keys,
+                              _self_attention && _is_decoder && lengths);
 
       // Several queries were masked to their windows: keep the keys of the last window.
       if (sliding_window && values_lengths && cached_keys)

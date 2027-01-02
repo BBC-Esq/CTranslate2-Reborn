@@ -32,7 +32,10 @@ namespace ctranslate2 {
                                dim_t bidirectional_window = 0,
                                bool allow_tiled_attention = false,
                                dim_t sliding_window = 0,
-                               dim_t num_keys = 0);
+                               dim_t num_keys = 0,
+                               // Whether the queries are the last positions of the keys and only
+                               // attend to the positions up to their own.
+                               bool causal = false);
 
   }
 }

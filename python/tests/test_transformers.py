@@ -2648,7 +2648,11 @@ def test_awq_checkpoint_is_read_without_awq_library(
         ),
     )
     # The AWQ kernels run in FP16, also when the checkpoint is in BF16.
-    norm = layer.input_layer_norm if architecture == "Gemma3" else layer.ffn.layer_norm
+    norm = (
+        layer.input_layer_norm
+        if architecture in ("Gemma2", "Gemma3")
+        else layer.ffn.layer_norm
+    )
     assert norm.gamma.dtype == "float16"
 
 
@@ -2675,7 +2679,14 @@ def test_unsupported_quantization_is_rejected(tmp_path, settings, message):
 
 def test_awq_rejects_unsupported_architecture(tmp_path):
     pytest.importorskip("transformers")
-    _save_awq_model(tmp_path, "gemm", "GemmaConfig", "GemmaForCausalLM")
+    _save_awq_model(
+        tmp_path,
+        "gemm",
+        "OPTConfig",
+        "OPTForCausalLM",
+        ffn_dim=128,
+        word_embed_proj_dim=64,
+    )
     with pytest.raises(NotImplementedError, match="this model architecture"):
         _load_awq_spec(tmp_path)
 

@@ -466,8 +466,9 @@ class ModelLoader(abc.ABC):
         spec.beta = module.bias
 
     def set_linear(self, spec, module, quant_type=common_spec.Quantization.CT2):
-        if not hasattr(module, "qweight"):
-            # AWQ checkpoints can leave some layers unquantized.
+        if quant_type == common_spec.Quantization.CT2 or not hasattr(module, "qweight"):
+            # AWQ checkpoints can leave some layers unquantized. The packed layers have no
+            # weight attribute, so the loaders without AWQ support raise an error here.
             spec.weight = module.weight
         else:
             spec.weight = module.qweight

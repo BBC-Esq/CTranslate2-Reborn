@@ -150,8 +150,10 @@ Three fixes added on 2027-01-01, also from upstream's development branch. With `
 - [Fix crash with return_alternatives when no token reaches min_alternative_expansion_prob  (#2310)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/b8b3d66445465b73e6ee3d5fce13cfd8a5db9418)
 - [fix: exclude the prompt from the result when the batch has a prompt of length 1 (#2302)](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/5260e3ef200643699e266bf0f2edbc4bf7a8440f)
 
-## AWQ conversion with Transformers 5 (2027-01-01)
+## AWQ models (2027-01-01)
 
-Transformers 5 loads AWQ models through the GPTQModel package, and imports it at a point where that import fails, so the conversion stopped even with upstream's fix above. The converter now imports it first. GPTQModel still has to be installed.
+Upstream needs GPTQModel or AutoAWQ to convert an AWQ model, and with Transformers 5 the conversion stopped or gave a model that failed on the GPU. The converter now reads AWQ files itself, with Transformers 4 or 5 and without either package, and gives a clear error for quantized models it can't convert. AWQ versions of Qwen3.5 and Qwen3.8 can be converted too; upstream's engine can't run those.
 
-- [Import GPTQModel before loading AWQ models on Transformers 5](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/46b6e2366209fc665f663f9c8289f995d0ca23d4)
+- [Import GPTQModel before loading AWQ models on Transformers 5](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/46b6e2366209fc665f663f9c8289f995d0ca23d4) (replaced by the next commit)
+- [Read AWQ checkpoints without GPTQModel or AutoAWQ](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/d90d9be36cd49ab365d039e2861ffcb40778674d)
+- [Support AWQ checkpoints of Qwen3.5 and Qwen3.8](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/1ab6c6945d995f8a17504af8b387025dbf928f9c)

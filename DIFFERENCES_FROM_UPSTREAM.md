@@ -166,3 +166,4 @@ Upstream needs GPTQModel or AutoAWQ to convert an AWQ model, and with Transforme
 - [Fix converting AWQ checkpoints of Gemma 4](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/636dc5d0371f62d9763a7075fb0a863a5bdd23a8)
 - [Fix running Phi-3 and Phi-4 in 16-bit and int8 types](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/13f631f8b808daf89a0eb41d73865a0057c27e1a)
 - [Read AWQ checkpoints with the layer names of GPTQModel 7](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/7f0c1944833d8c222f5d92d7700f725d09e4367b)
+- [Fix the positions of Phi-3 and Phi-4 around their original maximum length](https://github.com/BBC-Esq/CTranslate2-Reborn/commit/bb4b822e1015ea2c82d2ee2974fe2a80efa1b14c)

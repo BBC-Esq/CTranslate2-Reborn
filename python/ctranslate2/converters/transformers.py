@@ -70,7 +70,8 @@ def _get_awq_config(config):
 
     method = quantization_config.get("quant_method")
     version = quantization_config.get("version") or quantization_config.get("format")
-    version = str(version or "gemm").lower()
+    # Transformers 4 stores the version as an enum.
+    version = str(getattr(version, "value", version) or "gemm").lower()
     bits = quantization_config.get("bits", quantization_config.get("w_bit"))
     group_size = quantization_config.get("group_size")
     if group_size is None:

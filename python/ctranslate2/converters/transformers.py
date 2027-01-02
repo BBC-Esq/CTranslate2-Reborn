@@ -1,12 +1,12 @@
 import abc
 import argparse
 import gc
-import importlib.util
 import itertools
 import json
 import math
 import os
 import re
+import types
 
 from pathlib import Path
 from typing import List, Optional
@@ -58,28 +58,112 @@ _SUPPORTED_QUANTIZATION = {
 }
 
 
-def _get_awq_quantization_type(quantization_config):
-    # Transformers 5.x renamed AwqConfig.version to format.
-    variant = getattr(quantization_config, "format", None)
-    if variant is None:
-        variant = quantization_config.version
-    return _SUPPORTED_QUANTIZATION.get(variant)
-
-
-def _import_awq_backend(config):
-    # Transformers 5.x first imports GPTQModel while it builds the model on the meta
-    # device, where that import fails. Importing it beforehand avoids the error.
+def _get_awq_config(config):
+    """Returns the AWQ settings of a checkpoint, or None if it is not quantized."""
     quantization_config = getattr(config, "quantization_config", None)
-    if isinstance(quantization_config, dict):
-        quant_method = quantization_config.get("quant_method")
-    else:
-        quant_method = getattr(quantization_config, "quant_method", None)
-    if (
-        quant_method == "awq"
-        and int(transformers.__version__.split(".")[0]) >= 5
-        and importlib.util.find_spec("gptqmodel") is not None
-    ):
-        importlib.import_module("gptqmodel")
+    if not quantization_config:
+        return None
+    if isinstance(quantization_config, types.SimpleNamespace):
+        return quantization_config
+    if not isinstance(quantization_config, dict):
+        quantization_config = quantization_config.to_dict()
+
+    method = quantization_config.get("quant_method")
+    version = quantization_config.get("version") or quantization_config.get("format")
+    version = str(version or "gemm").lower()
+    bits = quantization_config.get("bits", quantization_config.get("w_bit"))
+    group_size = quantization_config.get("group_size")
+    if group_size is None:
+        group_size = quantization_config.get("q_group_size")
+
+    if method != "awq" or version not in _SUPPORTED_QUANTIZATION:
+        raise NotImplementedError(
+            "Quantization type '%s' (%s) is not supported. Only AWQ checkpoints in "
+            "these formats can be converted: %s"
+            % (method, version, ", ".join(_SUPPORTED_QUANTIZATION))
+        )
+    if bits != 4:
+        raise NotImplementedError("Only 4-bit AWQ is supported, not %s bits" % bits)
+    if version == "gemv" and group_size not in (64, 128):
+        raise NotImplementedError("AWQ GEMV requires group size 64 or 128")
+    if not group_size or group_size < 0 or group_size % 32 != 0:
+        raise NotImplementedError(
+            "The AWQ group size must be a multiple of 32, not %s" % group_size
+        )
+    return types.SimpleNamespace(
+        quant_method="awq", version=version, bits=bits, group_size=group_size
+    )
+
+
+def _normalize_module_name(name):
+    # Transformers versions and checkpoints nest the text model differently.
+    return ".".join(
+        part for part in name.split(".") if part not in ("model", "language_model")
+    )
+
+
+def _get_awq_model_class(model_class, awq_config, tensor_names):
+    """Makes Transformers load the packed AWQ tensors without an AWQ library."""
+    quant_type = _SUPPORTED_QUANTIZATION[awq_config.version]
+    quantized = {
+        _normalize_module_name(name[: -len(".qweight")])
+        for name in tensor_names
+        if name.endswith(".qweight")
+    }
+
+    group_size = awq_config.group_size
+
+    class AwqLinear(torch.nn.Module):
+        """Holds the packed tensors of an AWQ linear layer, as stored in the checkpoint."""
+
+        def __init__(self, linear):
+            super().__init__()
+            inputs, outputs = linear.in_features, linear.out_features
+            groups = inputs // group_size
+            if quant_type == common_spec.Quantization.AWQ_GEMM:
+                shapes = (
+                    (inputs, outputs // 8),
+                    (groups, outputs // 8),
+                    (groups, outputs),
+                )
+            else:
+                # A warp of the kernel reads the zero points of 1024 inputs at once, so
+                # they are padded to that many: 2 words with groups of 64, 1 with 128.
+                step = 128 // group_size
+                words = -(-groups // (8 * step)) * step
+                shapes = (outputs, inputs // 8), (outputs, words), (outputs, words * 8)
+            self.register_buffer("qweight", torch.empty(shapes[0], dtype=torch.int32))
+            self.register_buffer("qzeros", torch.empty(shapes[1], dtype=torch.int32))
+            self.register_buffer("scales", torch.empty(shapes[2], dtype=torch.float16))
+            self.bias = linear.bias
+
+        @property
+        def weight(self):
+            # Reached by the loaders that don't handle the packed tensors.
+            raise NotImplementedError(
+                "AWQ checkpoints are not supported for this model architecture"
+            )
+
+    class AwqModel(model_class):
+        def __init__(self, config, *args, **kwargs):
+            super().__init__(config, *args, **kwargs)
+            missing = set(quantized)
+            for name, module in list(self.named_modules()):
+                key = _normalize_module_name(name)
+                if key in quantized and isinstance(module, torch.nn.Linear):
+                    self.set_submodule(name, AwqLinear(module))
+                    missing.discard(key)
+            if missing or not quantized:
+                raise ValueError(
+                    "The AWQ tensors of this checkpoint do not match the layers of %s%s"
+                    % (
+                        model_class.__name__,
+                        ": " + ", ".join(sorted(missing)[:4]) if missing else "",
+                    )
+                )
+
+    AwqModel.__name__ = model_class.__name__
+    return AwqModel
 
 
 _MODEL_LOADERS = {}
@@ -259,11 +343,23 @@ class TransformersConverter(Converter):
             if self._trust_remote_code:
                 kwargs["trust_remote_code"] = self._trust_remote_code
 
-            _import_awq_backend(config)
+            awq_config = _get_awq_config(config)
+            if awq_config is not None:
+                model_class = _get_awq_model_class(
+                    model_class, awq_config, self._get_tensor_names()
+                )
+                # The AWQ kernels run in FP16.
+                kwargs["dtype"] = torch.float16
+                del config.quantization_config
 
             model = self.load_model(
                 model_class, self._model_name_or_path, **kwargs, **extra_kwargs
             )
+
+            if awq_config is not None:
+                model.config.quantization_config = awq_config
+                if hasattr(model.config, "text_config"):
+                    model.config.text_config.quantization_config = awq_config
 
             tokenizer_kwargs = {}
             if self._trust_remote_code:
@@ -295,6 +391,18 @@ class TransformersConverter(Converter):
 
     def load_tokenizer(self, tokenizer_class, model_name_or_path, **kwargs):
         return tokenizer_class.from_pretrained(model_name_or_path, **kwargs)
+
+    def _get_tensor_names(self):
+        try:
+            with open(self.get_model_file("model.safetensors.index.json")) as index:
+                return list(json.load(index)["weight_map"])
+        except ValueError:
+            pass
+        from safetensors import safe_open
+
+        path = self.get_model_file("model.safetensors")
+        with safe_open(path, framework="pt") as weights:
+            return list(weights.keys())
 
     def get_model_file(self, filename):
         if os.path.isdir(self._model_name_or_path):
@@ -358,7 +466,8 @@ class ModelLoader(abc.ABC):
         spec.beta = module.bias
 
     def set_linear(self, spec, module, quant_type=common_spec.Quantization.CT2):
-        if quant_type == common_spec.Quantization.CT2:
+        if not hasattr(module, "qweight"):
+            # AWQ checkpoints can leave some layers unquantized.
             spec.weight = module.weight
         else:
             spec.weight = module.qweight
@@ -2436,20 +2545,9 @@ class LlamaLoader(ModelLoader):
                 "original_max_position_embeddings"
             ]
 
-        quantization_config = getattr(model.config, "quantization_config", None)
+        quantization_config = _get_awq_config(model.config)
         if quantization_config:
-            quant_type = None
-            if quantization_config.quant_method == "awq":
-                quant_type = _get_awq_quantization_type(quantization_config)
-            if quant_type is None:
-                raise NotImplementedError(
-                    "Quantization type '%s' is not yet implemented. "
-                    "The following Quantization types are currently supported: %s"
-                    % (
-                        quantization_config.quant_method,
-                        ", ".join(_SUPPORTED_QUANTIZATION.keys()),
-                    )
-                )
+            quant_type = _SUPPORTED_QUANTIZATION[quantization_config.version]
             quant_group_size = quantization_config.group_size
             quant_bits = quantization_config.bits
         else:
@@ -2633,15 +2731,9 @@ class Gemma3Loader(ModelLoader):
                     for i in range(num_layers)
                 ]
 
-        quantization_config = getattr(text_config, "quantization_config", None)
+        quantization_config = _get_awq_config(text_config)
         if quantization_config:
-            if quantization_config.quant_method == "awq":
-                quant_type = _get_awq_quantization_type(quantization_config)
-            if quant_type is None:
-                raise NotImplementedError(
-                    "Quantization type '%s' is not yet implemented."
-                    % quantization_config.quant_method
-                )
+            quant_type = _SUPPORTED_QUANTIZATION[quantization_config.version]
             quant_group_size = quantization_config.group_size
             quant_bits = quantization_config.bits
         else:
@@ -2906,15 +2998,9 @@ class Gemma4Loader(ModelLoader):
                 for i in range(num_layers)
             ]
 
-        quantization_config = getattr(text_config, "quantization_config", None)
+        quantization_config = _get_awq_config(text_config)
         if quantization_config:
-            if quantization_config.quant_method == "awq":
-                quant_type = _get_awq_quantization_type(quantization_config)
-            if quant_type is None:
-                raise NotImplementedError(
-                    "Quantization type '%s' is not yet implemented."
-                    % quantization_config.quant_method
-                )
+            quant_type = _SUPPORTED_QUANTIZATION[quantization_config.version]
             quant_group_size = quantization_config.group_size
             quant_bits = quantization_config.bits
         else:
@@ -3160,19 +3246,9 @@ class MistralLoader(ModelLoader):
             model.config, 10_000
         )
 
-        quantization_config = getattr(model.config, "quantization_config", None)
+        quantization_config = _get_awq_config(model.config)
         if quantization_config:
-            if quantization_config.quant_method == "awq":
-                quant_type = _get_awq_quantization_type(quantization_config)
-            if quant_type is None:
-                raise NotImplementedError(
-                    "Quantization type '%s' is not yet implemented. "
-                    "The following Quantization types are currently supported: %s"
-                    % (
-                        quantization_config.quant_method,
-                        ", ".join(_SUPPORTED_QUANTIZATION.keys()),
-                    )
-                )
+            quant_type = _SUPPORTED_QUANTIZATION[quantization_config.version]
             quant_group_size = quantization_config.group_size
             quant_bits = quantization_config.bits
         else:
@@ -3295,20 +3371,9 @@ class Qwen2Loader(ModelLoader):
         )
 
         # Check for AWQ quantization config
-        quantization_config = getattr(model.config, "quantization_config", None)
+        quantization_config = _get_awq_config(model.config)
         if quantization_config:
-            quant_type = None
-            if quantization_config.quant_method == "awq":
-                quant_type = _get_awq_quantization_type(quantization_config)
-            if quant_type is None:
-                raise NotImplementedError(
-                    "Quantization type '%s' is not yet implemented. "
-                    "The following Quantization types are currently supported: %s"
-                    % (
-                        quantization_config.quant_method,
-                        ", ".join(_SUPPORTED_QUANTIZATION.keys()),
-                    )
-                )
+            quant_type = _SUPPORTED_QUANTIZATION[quantization_config.version]
             quant_group_size = quantization_config.group_size
             quant_bits = quantization_config.bits
         else:
@@ -3438,20 +3503,9 @@ class Qwen3Loader(ModelLoader):
             model.config, 1_000_000
         )
         # Check for AWQ quantization config
-        quantization_config = getattr(model.config, "quantization_config", None)
+        quantization_config = _get_awq_config(model.config)
         if quantization_config:
-            quant_type = None
-            if quantization_config.quant_method == "awq":
-                quant_type = _get_awq_quantization_type(quantization_config)
-            if quant_type is None:
-                raise NotImplementedError(
-                    "Quantization type '%s' is not yet implemented. "
-                    "The following Quantization types are currently supported: %s"
-                    % (
-                        quantization_config.quant_method,
-                        ", ".join(_SUPPORTED_QUANTIZATION.keys()),
-                    )
-                )
+            quant_type = _SUPPORTED_QUANTIZATION[quantization_config.version]
             quant_group_size = quantization_config.group_size
             quant_bits = quantization_config.bits
         else:
@@ -3921,20 +3975,9 @@ class Phi3Loader(ModelLoader):
             rotary_scaling_factor = 1
 
         # Check for AWQ quantization config
-        quantization_config = getattr(model.config, "quantization_config", None)
+        quantization_config = _get_awq_config(model.config)
         if quantization_config:
-            quant_type = None
-            if quantization_config.quant_method == "awq":
-                quant_type = _get_awq_quantization_type(quantization_config)
-            if quant_type is None:
-                raise NotImplementedError(
-                    "Quantization type '%s' is not yet implemented. "
-                    "The following Quantization types are currently supported: %s"
-                    % (
-                        quantization_config.quant_method,
-                        ", ".join(_SUPPORTED_QUANTIZATION.keys()),
-                    )
-                )
+            quant_type = _SUPPORTED_QUANTIZATION[quantization_config.version]
             quant_group_size = quantization_config.group_size
             quant_bits = quantization_config.bits
         else:

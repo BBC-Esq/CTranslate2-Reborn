@@ -2,7 +2,6 @@ import inspect
 import json
 import os
 import shutil
-import sys
 
 from unittest import mock
 
@@ -2530,26 +2529,165 @@ def test_phi3_awq_splits_gate_up_proj_on_the_output_axis(version):
     assert ffn.linear_0_noact.weight.shape == expected_shape
 
 
+def _save_awq_model(path, version, config_class, model_class, group_size=32, **kwargs):
+    """Saves a tiny model in AWQ's format, and returns its packed tensors."""
+    import torch
+    import transformers
+
+    from safetensors.torch import save_file
+
+    config = getattr(transformers, config_class)(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        **kwargs,
+    )
+    model = getattr(transformers, model_class)(config).to(torch.bfloat16)
+    tensors = {}
+    for name, value in model.state_dict().items():
+        if "_proj.weight" not in name:
+            tensors[name] = value.contiguous()
+            continue
+        prefix = name[: -len("weight")]
+        outputs, inputs = value.shape
+        groups = inputs // group_size
+        if version == "gemm":
+            shapes = (inputs, outputs // 8), (groups, outputs // 8), (groups, outputs)
+        else:
+            words = -(-groups // 16) * 2  # Padded for the kernel (groups of 64).
+            shapes = (outputs, inputs // 8), (outputs, words), (outputs, words * 8)
+        for key, shape in zip(("qweight", "qzeros"), shapes):
+            tensors[prefix + key] = torch.randint(
+                0, 2**31 - 1, shape, dtype=torch.int32
+            )
+        tensors[prefix + "scales"] = torch.rand(shapes[2]).to(torch.bfloat16)
+    if config.tie_word_embeddings:
+        tensors.pop("lm_head.weight", None)
+    config.save_pretrained(path)
+    config_path = path / "config.json"
+    values = json.loads(config_path.read_text())
+    values["dtype"] = values["torch_dtype"] = "bfloat16"
+    values["quantization_config"] = {
+        "quant_method": "awq",
+        "version": version,
+        "bits": 4,
+        "group_size": group_size,
+        "zero_point": True,
+    }
+    config_path.write_text(json.dumps(values))
+    save_file(tensors, path / "model.safetensors", metadata={"format": "pt"})
+    return tensors
+
+
+def _load_awq_spec(path):
+    import transformers
+
+    class Converter(ctranslate2.converters.TransformersConverter):
+        def load_tokenizer(self, *args, **kwargs):
+            return mock.Mock(
+                get_vocab=lambda: {str(i): i for i in range(64)},
+                bos_token="0",
+                eos_token="1",
+                unk_token="2",
+            )
+
+    assert transformers
+    spec = Converter(str(path))._load()
+    spec.validate()
+    return spec
+
+
+@pytest.mark.parametrize("version,group_size", [("gemm", 32), ("gemv", 64)])
 @pytest.mark.parametrize(
-    "version,quant_method,expected",
-    [("5.0.0", "awq", True), ("5.0.0", "gptq", False), ("4.57.3", "awq", False)],
+    "architecture", ["Llama", "Mistral", "Qwen2", "Qwen3", "Gemma3"]
 )
-def test_awq_backend_imported_before_model(
-    tmp_path, monkeypatch, version, quant_method, expected
+def test_awq_checkpoint_is_read_without_awq_library(
+    tmp_path, architecture, version, group_size
 ):
-    transformers = pytest.importorskip("transformers")
-    from ctranslate2.converters.transformers import _import_awq_backend
+    pytest.importorskip("transformers")
+    config_class = architecture + (
+        "TextConfig" if architecture == "Gemma3" else "Config"
+    )
+    if not hasattr(pytest.importorskip("transformers"), config_class):
+        pytest.skip("Requires a newer version of Transformers")
+    tensors = _save_awq_model(
+        tmp_path, version, config_class, architecture + "ForCausalLM", group_size
+    )
+    layer = _load_awq_spec(tmp_path).decoder.layer[1]
 
-    # Like GPTQModel, this module cannot be imported on the meta device.
-    (tmp_path / "gptqmodel.py").write_text("import torch\ntorch.tensor([1]).item()\n")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(transformers, "__version__", version)
-    monkeypatch.delitem(sys.modules, "gptqmodel", raising=False)
+    prefix = "model.layers.1."
+    for spec, name in (
+        (layer.ffn.linear_0, "mlp.gate_proj."),
+        (layer.ffn.linear_0_noact, "mlp.up_proj."),
+        (layer.ffn.linear_1, "mlp.down_proj."),
+        (layer.self_attention.linear[1], "self_attn.o_proj."),
+    ):
+        for attribute, key in (
+            ("weight", "qweight"),
+            ("weight_zero", "qzeros"),
+            ("weight_scale", "scales"),
+        ):
+            value = tensors[prefix + name + key]
+            expected = value.half() if key == "scales" else value
+            np.testing.assert_array_equal(
+                getattr(spec, attribute).numpy(), expected.numpy()
+            )
+    axis = 1 if version == "gemm" else 0
+    np.testing.assert_array_equal(
+        layer.self_attention.linear[0].weight.numpy(),
+        np.concatenate(
+            [
+                tensors[prefix + "self_attn.%s_proj.qweight" % key].numpy()
+                for key in "qkv"
+            ],
+            axis=axis,
+        ),
+    )
+    # The AWQ kernels run in FP16, also when the checkpoint is in BF16.
+    norm = layer.input_layer_norm if architecture == "Gemma3" else layer.ffn.layer_norm
+    assert norm.gamma.dtype == "float16"
 
-    config = transformers.Qwen3Config()
-    config.quantization_config = {"quant_method": quant_method}
-    try:
-        _import_awq_backend(config)
-        assert ("gptqmodel" in sys.modules) == expected
-    finally:
-        sys.modules.pop("gptqmodel", None)
+
+@pytest.mark.parametrize(
+    "settings,message",
+    [
+        ({"bits": 8}, "4-bit"),
+        ({"group_size": 48}, "group size"),
+        ({"group_size": -1}, "group size"),
+        ({"version": "llm-awq"}, "not supported"),
+        ({"quant_method": "gptq"}, "not supported"),
+    ],
+)
+def test_unsupported_quantization_is_rejected(tmp_path, settings, message):
+    pytest.importorskip("transformers")
+    _save_awq_model(tmp_path, "gemm", "MistralConfig", "MistralForCausalLM")
+    path = tmp_path / "config.json"
+    config = json.loads(path.read_text())
+    config["quantization_config"].update(settings)
+    path.write_text(json.dumps(config))
+    with pytest.raises(NotImplementedError, match=message):
+        _load_awq_spec(tmp_path)
+
+
+def test_awq_rejects_unsupported_architecture(tmp_path):
+    pytest.importorskip("transformers")
+    _save_awq_model(tmp_path, "gemm", "GemmaConfig", "GemmaForCausalLM")
+    with pytest.raises(NotImplementedError, match="this model architecture"):
+        _load_awq_spec(tmp_path)
+
+
+def test_awq_rejects_unknown_tensor_names(tmp_path):
+    pytest.importorskip("transformers")
+    from safetensors.torch import save_file
+
+    tensors = _save_awq_model(tmp_path, "gemm", "Qwen3Config", "Qwen3ForCausalLM")
+    tensors = {
+        name.replace("down_proj", "down"): value for name, value in tensors.items()
+    }
+    save_file(tensors, tmp_path / "model.safetensors", metadata={"format": "pt"})
+    with pytest.raises(ValueError, match="do not match the layers"):
+        _load_awq_spec(tmp_path)

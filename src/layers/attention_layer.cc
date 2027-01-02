@@ -223,12 +223,10 @@ namespace ctranslate2 {
       const dim_t dim = _dim == 0 ? x.dim(-1) : _dim;
 
       if (!_sin || _sin.device() != device || _sin.device_index() != x.device_index()
-          || _sin.dtype() != dtype || offset + max_time > _sin.dim(0)) {
+          || _sin.dtype() != dtype || needs_new_tables(offset + max_time)) {
         _sin_half.reset();
         _cos_half.reset();
-        const dim_t cur_num_positions = _sin ? _sin.dim(0) : 0;
-        const dim_t new_num_positions = std::max(offset + max_time, cur_num_positions + _num_initial_positions);
-        initialize(new_num_positions, dim, device, dtype);
+        initialize(offset + max_time, dim, device, dtype);
         if (fa2) {
           if (!_sin_half)
           {
@@ -267,11 +265,8 @@ namespace ctranslate2 {
       const DataType dtype = sin.dtype();
       const dim_t dim = _dim == 0 ? depth : _dim;
 
-      if (!_sin || offset + max_time > _sin.dim(0)) {
-        const dim_t cur_num_positions = _sin ? _sin.dim(0) : 0;
-        const dim_t new_num_positions = std::max(offset + max_time, cur_num_positions + _num_initial_positions);
-        initialize(new_num_positions, dim, device, dtype);
-      }
+      if (!_sin || needs_new_tables(offset + max_time))
+        initialize(offset + max_time, dim, device, dtype);
 
       TYPE_DISPATCH(dtype,
                     {
@@ -280,21 +275,30 @@ namespace ctranslate2 {
                     });
     }
 
-    void RotaryEmbeddings::initialize(const dim_t num_positions,
+    bool RotaryEmbeddings::use_long_factors(const dim_t length) const {
+      return _scaling_type == RotaryScalingType::Su && length > _original_max_position_embeddings;
+    }
+
+    bool RotaryEmbeddings::needs_new_tables(const dim_t length) const {
+      // The factors depend on the length of the current sequence, so a long sequence must not
+      // change the positions of the next ones.
+      return length > _sin.dim(0) || use_long_factors(length) != _long_factors;
+    }
+
+    void RotaryEmbeddings::initialize(const dim_t length,
                                       const dim_t dim,
                                       const Device device,
                                       const DataType dtype) {
+      const dim_t cur_num_positions = _sin ? _sin.dim(0) : 0;
+      dim_t num_positions = std::max(length, cur_num_positions + _num_initial_positions);
+      _long_factors = use_long_factors(length);
+      if (_scaling_type == RotaryScalingType::Su && !_long_factors)
+        num_positions = std::min(num_positions, _original_max_position_embeddings);
+
       StorageView inv_freq({1, dim / 2});
       if (_scaling_type == RotaryScalingType::Su) {
-        StorageView* scaling_factor;
-        for (dim_t i = 0; i < inv_freq.size(); ++i) {
-          if (num_positions > _original_max_position_embeddings)
-            scaling_factor = _rotary_scaling_long_factor.get();
-          else
-            scaling_factor = _rotary_scaling_short_factor.get();
-          inv_freq.at<float>(i) = 1.f / (scaling_factor->at<float>(i) *
-                                         (std::pow(_base, float(i * 2) / float(dim))));
-        }
+        for (dim_t i = 0; i < inv_freq.size(); ++i)
+          inv_freq.at<float>(i) = get_scaled_inv_freq(i, dim, _long_factors);
       }
       else {
         for (dim_t i = 0; i < inv_freq.size(); ++i)
@@ -324,33 +328,10 @@ namespace ctranslate2 {
           inv_freq = std::move(new_freqs);
         }
       }
-      if (inv_freq.device() != device)
-        inv_freq = inv_freq.to(device);
-
-      StorageView t({num_positions, 1});
-      for (dim_t i = 0; i < t.size(); ++i)
-        t.at<float>(i) = _scaling_type != RotaryScalingType::Linear ? i : float(i) / _scaling_factor;
-      if (t.device() != device)
-        t = t.to(device);
-
-      StorageView freqs(device);
-      ops::MatMul()(t, inv_freq, freqs);
-
-      if (_interleave)
-        freqs.expand_dims(-1);
-
-      StorageView emb(device);
-      ops::Concat(-1)({&freqs, &freqs}, emb);
-
-      if (_interleave) {
-        emb.reshape({num_positions, dim});
-      }
 
       StorageView sin(device);
-      ops::Sin()(emb, sin);
-
       StorageView cos(device);
-      ops::Cos()(emb, cos);
+      compute_sin_cos(std::move(inv_freq), 0, num_positions, sin, cos);
 
       // Apply the longrope attention scaling while the tables are still in
       // float32: ops::Mul() requires both operands to share the dtype of the
@@ -378,6 +359,74 @@ namespace ctranslate2 {
         _cos = std::move(cos);
       else
         _cos = cos.to(dtype);
+    }
+
+    void RotaryEmbeddings::compute_sin_cos(StorageView inv_freq,
+                                           const dim_t first_position,
+                                           const dim_t num_positions,
+                                           StorageView& sin,
+                                           StorageView& cos) const {
+      const Device device = sin.device();
+      const dim_t dim = inv_freq.dim(-1) * 2;
+      if (inv_freq.device() != device)
+        inv_freq = inv_freq.to(device);
+
+      StorageView t({num_positions, 1});
+      for (dim_t i = 0; i < t.size(); ++i) {
+        const float position = first_position + i;
+        t.at<float>(i) = (_scaling_type != RotaryScalingType::Linear
+                          ? position
+                          : position / _scaling_factor);
+      }
+      if (t.device() != device)
+        t = t.to(device);
+
+      StorageView freqs(device);
+      ops::MatMul()(t, inv_freq, freqs);
+
+      if (_interleave)
+        freqs.expand_dims(-1);
+
+      StorageView emb(device);
+      ops::Concat(-1)({&freqs, &freqs}, emb);
+
+      if (_interleave) {
+        emb.reshape({num_positions, dim});
+      }
+
+      ops::Sin()(emb, sin);
+      ops::Cos()(emb, cos);
+    }
+
+    float RotaryEmbeddings::get_scaled_inv_freq(const dim_t index,
+                                                const dim_t dim,
+                                                const bool long_factors) const {
+      const auto& factors = long_factors ? _rotary_scaling_long_factor : _rotary_scaling_short_factor;
+      return 1.f / (factors->at<float>(index) * std::pow(_base, float(index * 2) / float(dim)));
+    }
+
+    void RotaryEmbeddings::update_cached_keys(StorageView& keys,
+                                              const dim_t offset,
+                                              const dim_t length) const {
+      if (keys.empty() || use_long_factors(offset) || !use_long_factors(length))
+        return;
+
+      // The cached keys were rotated with the short factors, but the next queries and keys use the
+      // long ones. Rotations add up, so rotate the cached keys by the difference of the angles.
+      const dim_t dim = _dim == 0 ? keys.dim(-1) : _dim;
+      const dim_t num_keys = _transpose ? keys.dim(-2) : keys.dim(-3);
+      StorageView inv_freq({1, dim / 2});
+      for (dim_t i = 0; i < inv_freq.size(); ++i)
+        inv_freq.at<float>(i) = (get_scaled_inv_freq(i, dim, true)
+                                 - get_scaled_inv_freq(i, dim, false));
+
+      StorageView sin(keys.device());
+      StorageView cos(keys.device());
+      compute_sin_cos(std::move(inv_freq), offset - num_keys, num_keys, sin, cos);
+
+      StorageView rotated_keys(keys.dtype(), keys.device());
+      _rotary_op(keys, sin.to(keys.dtype()), cos.to(keys.dtype()), rotated_keys, _transpose);
+      keys = std::move(rotated_keys);
     }
 
 

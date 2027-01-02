@@ -103,6 +103,10 @@ namespace ctranslate2 {
                        StorageView& sin,
                        StorageView& cos);
 
+      // Some models rotate sequences longer than their original maximum length differently. When a
+      // sequence grows from offset to length positions, updates its cached keys if needed.
+      void update_cached_keys(StorageView& keys, const dim_t offset, const dim_t length) const;
+
       StorageView& get_cos_half() {
         return *_cos_half;
       }
@@ -120,7 +124,15 @@ namespace ctranslate2 {
       }
 
     private:
-      void initialize(const dim_t num_positions,
+      bool use_long_factors(const dim_t length) const;
+      bool needs_new_tables(const dim_t length) const;
+      float get_scaled_inv_freq(const dim_t index, const dim_t dim, const bool long_factors) const;
+      void compute_sin_cos(StorageView inv_freq,
+                           const dim_t first_position,
+                           const dim_t num_positions,
+                           StorageView& sin,
+                           StorageView& cos) const;
+      void initialize(const dim_t length,
                       const dim_t dim,
                       const Device device,
                       const DataType dtype);
@@ -141,6 +153,7 @@ namespace ctranslate2 {
       const ops::Rotary _rotary_op;
       const bool _transpose;
 
+      bool _long_factors = false;
       StorageView _sin;
       StorageView _cos;
       std::unique_ptr<StorageView> _sin_half;

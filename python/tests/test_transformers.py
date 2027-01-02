@@ -1,3 +1,4 @@
+import copy
 import inspect
 import json
 import os
@@ -2791,11 +2792,12 @@ def test_phi3_scaling_factors_keep_their_precision(tmp_path, device, quantizatio
         },
     )
     model = transformers.Phi3ForCausalLM(config).eval()
-    spec = Phi3Loader().get_model_spec(model)
+    spec = Phi3Loader().get_model_spec(copy.deepcopy(model))
     tokens = [str(i) for i in range(64)]
     spec.register_vocabulary(tokens)
     spec.config.bos_token, spec.config.eos_token = "0", "1"
     spec.config.unk_token = "2"
+    spec.config.layer_norm_epsilon = config.rms_norm_eps
     spec.validate()
     spec.optimize(quantization=quantization)
     factors = spec.variables()[
@@ -2808,10 +2810,81 @@ def test_phi3_scaling_factors_keep_their_precision(tmp_path, device, quantizatio
         generator = ctranslate2.Generator(
             str(tmp_path), device=device, compute_type=compute_type
         )
-        for length in (16, 48):  # Uses the short, then the long factors.
+        results = {}
+        # Uses the short, the long, and again the short factors.
+        for length in (16, 48, 16):
             output = generator.forward_batch([tokens[3 : 3 + length]])
             output = output.to_device(ctranslate2.Device.cpu)
-            assert np.isfinite(np.array(output.to(ctranslate2.DataType.float32))).all()
+            output = np.array(output.to(ctranslate2.DataType.float32))
+            assert np.isfinite(output).all()
+            # A long sequence must not change the results of the next ones.
+            np.testing.assert_array_equal(results.setdefault(length, output), output)
+            if quantization == "float16" and compute_type == "float32":
+                with torch.no_grad():
+                    expected = model(torch.arange(3, 3 + length)[None]).logits
+                np.testing.assert_allclose(output, expected.float().numpy(), atol=1e-2)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("prompt_length", [8, 28, 40])
+def test_phi3_generation_past_the_original_length(tmp_path, device, prompt_length):
+    """The keys cached with the short factors are updated when the long ones apply."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from ctranslate2.converters.transformers import Phi3Loader
+
+    if device == "cuda" and not ctranslate2.get_cuda_device_count():
+        pytest.skip("Requires a GPU")
+
+    torch.manual_seed(0)
+    # With a single layer, updating the cached keys is the same as recomputing them.
+    config = transformers.Phi3Config(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=128,
+        original_max_position_embeddings=32,
+        pad_token_id=0,
+        rope_scaling={
+            "type": "longrope",
+            "long_factor": [1.0 + 0.3003 * i for i in range(16)],
+            "short_factor": [1.0 + 0.1003 * i for i in range(16)],
+        },
+    )
+    model = transformers.Phi3ForCausalLM(config).eval()
+    spec = Phi3Loader().get_model_spec(copy.deepcopy(model))
+    tokens = [str(i) for i in range(64)]
+    spec.register_vocabulary(tokens)
+    spec.config.bos_token, spec.config.eos_token = "0", "1"
+    spec.config.unk_token = "2"
+    spec.config.layer_norm_epsilon = config.rms_norm_eps
+    spec.validate()
+    spec.save(str(tmp_path))
+    generator = ctranslate2.Generator(
+        str(tmp_path), device=device, compute_type="float32"
+    )
+
+    prompt = [3 + i * 7 % 60 for i in range(prompt_length)]
+    result = generator.generate_batch(
+        [[tokens[i] for i in prompt]],
+        max_length=32,
+        min_length=32,
+        sampling_topk=1,
+        include_prompt_in_result=False,
+        return_logits_vocab=True,
+    )[0]
+    output = prompt + result.sequences_ids[0]
+    for step, logits in enumerate(result.logits[0]):
+        logits = logits.to_device(ctranslate2.Device.cpu)
+        with torch.no_grad():
+            expected = model(torch.tensor([output[: prompt_length + step]])).logits
+        expected = expected[0, -1].numpy().copy()
+        actual = np.array(logits)
+        expected[1] = actual[1]  # The end token is disabled by min_length.
+        np.testing.assert_allclose(actual, expected, atol=1e-5, err_msg=str(step))
 
 
 @pytest.mark.parametrize("unquantized", ["qkv", "q"])

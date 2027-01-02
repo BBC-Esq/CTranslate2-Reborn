@@ -855,6 +855,10 @@ namespace ctranslate2 {
             *cached_values = std::move(values_proj);
           } else {
             num_cached_keys = cached_keys->dim(_cache_time_dim);
+            if (_rotary_embeddings)
+              _rotary_embeddings->update_cached_keys(*cached_keys,
+                                                     offset,
+                                                     offset + keys_proj.dim(_cache_time_dim));
             const ops::Concat concat_op(_cache_time_dim);
             StorageView& tmp = fused_proj;  // Reuse storage.
             tmp = std::move(*cached_keys);
